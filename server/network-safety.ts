@@ -97,3 +97,33 @@ export async function assertSafeMcpEndpoint(value: string) {
   }
   return url.toString();
 }
+
+export async function assertSafeAgentTargetUrl(value: string) {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error("Agent Mode URLs must be valid public HTTPS URLs.");
+  }
+  if (url.protocol !== "https:" || url.username || url.password || url.hash) {
+    throw new Error("Agent Mode may extract only HTTPS URLs without credentials or fragments.");
+  }
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (!host || host === "localhost" || host.endsWith(".local") || host === "metadata.google.internal") {
+    throw new Error("Agent Mode cannot extract local or metadata URLs.");
+  }
+  if (isIP(host)) {
+    if (!isPublicIpAddress(host)) throw new Error("Agent Mode cannot extract private, reserved, or link-local IP addresses.");
+    return url.toString();
+  }
+  let addresses: Array<{ address: string; family: number }>;
+  try {
+    addresses = await lookup(host, { all: true, verbatim: true });
+  } catch {
+    throw new Error("Agent Mode URL hostname could not be resolved.");
+  }
+  if (!addresses.length || addresses.some(entry => !isPublicIpAddress(entry.address))) {
+    throw new Error("Agent Mode URLs must resolve only to public IP addresses.");
+  }
+  return url.toString();
+}

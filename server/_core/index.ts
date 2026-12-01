@@ -10,6 +10,7 @@ import { serveStatic, setupVite } from "./vite";
 import { streamResearch } from "../research";
 import { streamChat } from "../chat-stream";
 import { streamCodeSwarm } from "../code-swarm";
+import { streamAgentMode } from "../agent-mode";
 import { generateMedia } from "../media";
 import { synthesizeSpeech } from "../speech";
 
@@ -27,6 +28,7 @@ async function startServer() {
   });
   app.post("/api/research/stream", streamResearch);
   app.post("/api/chat/stream", streamChat);
+  app.post("/api/chat/agent", streamAgentMode);
   app.post("/api/code/swarm", streamCodeSwarm);
   app.post("/api/media/generate", generateMedia);
   app.post("/api/speech/synthesize", synthesizeSpeech);

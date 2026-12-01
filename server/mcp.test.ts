@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { sanitizeGeminiSchema } from "./mcp";
 import { decryptVaultValue, encryptVaultValue } from "./vault-crypto";
-import { assertSafeMcpEndpoint, isPublicIpAddress } from "./network-safety";
+import { assertSafeAgentTargetUrl, assertSafeMcpEndpoint, isPublicIpAddress } from "./network-safety";
 
 afterEach(() => vi.unstubAllEnvs());
 
@@ -55,5 +55,13 @@ describe("MCP integration helpers", () => {
     await expect(assertSafeMcpEndpoint("https://127.0.0.1/mcp")).rejects.toThrow("Private, reserved, and link-local");
     await expect(assertSafeMcpEndpoint("http://localhost:3000/mcp")).resolves.toContain("localhost");
     await expect(assertSafeMcpEndpoint("http://example.com/mcp")).rejects.toThrow("MCP endpoints must use HTTPS");
+  });
+
+  it("allows Agent Mode extraction only from public HTTPS targets", async () => {
+    await expect(assertSafeAgentTargetUrl("http://8.8.8.8/article")).rejects.toThrow("HTTPS");
+    await expect(assertSafeAgentTargetUrl("https://user:pass@8.8.8.8/article")).rejects.toThrow("without credentials");
+    await expect(assertSafeAgentTargetUrl("https://127.0.0.1/private")).rejects.toThrow("private, reserved, or link-local");
+    await expect(assertSafeAgentTargetUrl("https://localhost/article")).rejects.toThrow("local or metadata");
+    await expect(assertSafeAgentTargetUrl("https://8.8.8.8/article")).resolves.toContain("8.8.8.8");
   });
 });

@@ -89,11 +89,11 @@ const TOOLS = [
     accent: "violet",
   },
   {
-    id: "code",
-    label: "Lexed Code",
-    description: "Multi-file architecture & work-stealing subagent swarm",
-    icon: Code2,
-    accent: "cyan",
+    id: "agent",
+    label: "Agent Mode",
+    description: "Research, inspect sources, and work across steps",
+    icon: BrainCircuit,
+    accent: "gold",
   },
   {
     id: "research",
@@ -113,7 +113,7 @@ const TOOLS = [
 
 type ModelName = (typeof MODELS)[number]["name"];
 type ThinkingName = (typeof THINKING)[number]["id"];
-type ToolId = (typeof TOOLS)[number]["id"];
+type ToolId = (typeof TOOLS)[number]["id"] | "code";
 type UtilityPanel = "settings" | "plugins" | "connections";
 type Message = {
   id: string;
@@ -123,7 +123,13 @@ type Message = {
   continuable?: boolean;
   finishReason?: string;
   context?: "canvas";
+  agentMode?: boolean;
+  agentSteps?: AgentStep[];
+  agentEvidence?: AgentEvidence[];
 };
+
+type AgentStep = { step: number; tool: string; status: "running" | "complete" | "error"; text: string };
+type AgentEvidence = { step: number; title: string; url: string; domain: string; summary: string };
 
 type Conversation = {
   id: string;
@@ -196,7 +202,9 @@ const initialConversations: Conversation[] = [
 type ChatStreamEvent =
   | { type: "status"; text: string }
   | { type: "text"; text: string }
-  | { type: "complete"; finishReason: string; continuable: boolean }
+  | { type: "agent_step"; step: AgentStep }
+  | { type: "agent_evidence"; items: AgentEvidence[] }
+  | { type: "complete"; finishReason: string; continuable?: boolean; toolSteps?: number }
   | { type: "error"; message: string };
 
 async function readSseEvents(response: Response, onEvent: (event: ChatStreamEvent) => void) {
@@ -228,6 +236,15 @@ async function readSseEvents(response: Response, onEvent: (event: ChatStreamEven
 }
 
 const stripCanvasFences = (text: string) => text.replace(/^\s*```[a-zA-Z0-9_-]*\s*\n?/, "").replace(/\n?```\s*$/, "");
+
+const safeAgentSourceUrl = (value: string) => {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password ? url.href : null;
+  } catch {
+    return null;
+  }
+};
 
 const firstName = (name?: string | null) =>
   name?.trim().split(/\s+/)[0] || "there";
@@ -302,6 +319,9 @@ export default function Home() {
   const [glbMetadataError, setGlbMetadataError] = useState("");
   const [conversations, setConversations] = useState(initialConversations);
   const [activeConversationId, setActiveConversationId] = useState("launch");
+  const [chatMenuId, setChatMenuId] = useState<string | null>(null);
+  const [renamingConversationId, setRenamingConversationId] = useState<string | null>(null);
+  const [conversationTitleDraft, setConversationTitleDraft] = useState("");
   const activeConversationIdRef = useRef(activeConversationId);
   const [justSpokeId, setJustSpokeId] = useState<string | null>(null);
   const [researchStages, setResearchStages] = useState<ResearchStage[]>([]);
@@ -322,6 +342,7 @@ export default function Home() {
 </body></html>`);
   const [canvasGenerating, setCanvasGenerating] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
+  const agentAbortRef = useRef<AbortController | null>(null);
   const logoutMutation = trpc.auth.logout.useMutation();
   const saveMemoryMutation = trpc.lexed.memory.save.useMutation({ onSuccess: () => memoriesQuery.refetch() });
   const deleteMemoryMutation = trpc.lexed.memory.delete.useMutation({ onSuccess: () => memoriesQuery.refetch() });
@@ -370,6 +391,7 @@ export default function Home() {
   };
 
   const startNewChat = () => {
+    agentAbortRef.current?.abort();
     const conversation: Conversation = { id: crypto.randomUUID(), title: "New chat", time: "Just now", active: true, messages: [] };
     setConversations(items => [conversation, ...items.map(item => ({ ...item, active: false }))]);
     setActiveConversationId(conversation.id);
@@ -383,6 +405,33 @@ export default function Home() {
     setGlbMetadataError("");
     setAttachment(null);
     setShowSidebar(true);
+    setChatMenuId(null);
+    setRenamingConversationId(null);
+  };
+
+  const saveConversationRename = (conversationId: string) => {
+    const title = conversationTitleDraft.trim().slice(0, 80);
+    if (!title) return;
+    setConversations(items => items.map(item => item.id === conversationId ? { ...item, title } : item));
+    setRenamingConversationId(null);
+    setChatMenuId(null);
+  };
+
+  const deleteConversation = (conversation: Conversation) => {
+    if (!window.confirm(`Delete “${conversation.title}”? This can’t be undone.`)) return;
+    const replacement = conversations.find(item => item.id !== conversation.id) ?? {
+      id: crypto.randomUUID(), title: "New chat", time: "Just now", active: true, messages: [],
+    };
+    if (conversation.id === activeConversationId) {
+      agentAbortRef.current?.abort();
+      setActiveConversationId(replacement.id);
+    }
+    setConversations(items => {
+      const remaining = items.filter(item => item.id !== conversation.id);
+      return remaining.length ? remaining : [replacement];
+    });
+    setChatMenuId(null);
+    if (renamingConversationId === conversation.id) setRenamingConversationId(null);
   };
 
   const appendMessageToConversation = (conversationId: string, message: Message) => {
@@ -434,7 +483,7 @@ export default function Home() {
       } else if (event.type === "complete") {
         completed = true;
         finishReason = event.finishReason;
-        continuable = event.continuable;
+        continuable = Boolean(event.continuable);
         updateConversationMessage(conversationId, messageId, message => ({ ...message, continuable, finishReason }));
       } else if (event.type === "error") {
         throw new Error(event.message || "Lexed could not complete that turn.");
@@ -442,6 +491,69 @@ export default function Home() {
     });
     if (!completed) throw new Error("Lexed's stream ended before completion.");
     return { text: assembled, finishReason, continuable };
+  };
+
+  const runAgentTurn = async (prompt: string, conversationId: string) => {
+    const assistantId = crypto.randomUUID();
+    const controller = new AbortController();
+    agentAbortRef.current = controller;
+    appendMessageToConversation(conversationId, { id: assistantId, role: "assistant", content: "", meta: `Agent Mode · ${model} · ${thinking}`, agentMode: true, agentSteps: [] });
+    try {
+      const response = await fetch("/api/chat/agent", {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json", accept: "text/event-stream" },
+        body: JSON.stringify({ prompt, history: activeConversation.messages.slice(-12).map(message => ({ role: message.role, content: message.content })), model, thinking }),
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => null) as { message?: string } | null;
+        throw new Error(body?.message || "Agent Mode could not start this turn.");
+      }
+      let completed = false;
+      let receivedText = false;
+      let assembled = "";
+      await readSseEvents(response, event => {
+        if (event.type === "status") {
+          if (activeConversationIdRef.current === conversationId) setStreamStatus(event.text);
+        } else if (event.type === "agent_step") {
+          updateConversationMessage(conversationId, assistantId, message => ({
+            ...message,
+            agentSteps: [...(message.agentSteps ?? []).filter(step => step.step !== event.step.step), event.step].sort((a, b) => a.step - b.step),
+          }));
+        } else if (event.type === "agent_evidence") {
+          updateConversationMessage(conversationId, assistantId, message => ({
+            ...message,
+            agentEvidence: [...(message.agentEvidence ?? []).filter(item => !event.items.some(incoming => incoming.url === item.url)), ...event.items].slice(-12),
+          }));
+        } else if (event.type === "text") {
+          receivedText = true;
+          assembled += event.text;
+          updateConversationMessage(conversationId, assistantId, message => ({ ...message, content: message.content + event.text }));
+        } else if (event.type === "complete") {
+          completed = true;
+          updateConversationMessage(conversationId, assistantId, message => ({ ...message, finishReason: event.finishReason, meta: `Agent Mode · ${model} · ${event.toolSteps ?? 0} steps` }));
+        } else if (event.type === "error") {
+          throw new Error(event.message || "Agent Mode could not complete this turn.");
+        }
+      });
+      if (!completed || !receivedText) throw new Error("Agent Mode ended before returning a complete answer.");
+      if (activeConversationIdRef.current === conversationId) {
+        if (assembled) speakLive(assembled);
+        void snapshotQuery.refetch();
+      }
+    } catch (error) {
+      const stopped = controller.signal.aborted || (error instanceof Error && error.name === "AbortError");
+      updateConversationMessage(conversationId, assistantId, message => ({
+        ...message,
+        content: message.content || (stopped ? "Agent Mode stopped." : error instanceof Error ? error.message : "Agent Mode could not complete this turn."),
+        meta: stopped ? "Agent Mode · Stopped" : "Agent Mode · Paused",
+      }));
+    } finally {
+      if (agentAbortRef.current === controller) agentAbortRef.current = null;
+      setIsThinking(false);
+      setStreamStatus("");
+    }
   };
 
   const handleContinue = async (conversationId: string, message: Message) => {
@@ -600,6 +712,11 @@ export default function Home() {
       setCodeRequest({ id: crypto.randomUUID(), prompt, model, ...(glbMetadata ? { glbMetadata } : {}) });
       setShowCodeDrawer(true);
       setIsThinking(false);
+      return;
+    }
+
+    if (activeTool === "agent") {
+      await runAgentTurn(prompt, conversationId);
       return;
     }
 
@@ -868,7 +985,7 @@ export default function Home() {
                 <button className={`sidebar-link ${utilityPanel === "connections" ? "active" : ""}`} onClick={() => setUtilityPanel("connections")}><Link2 size={15} />Connections</button>
                 <button className={`sidebar-link ${utilityPanel === "plugins" ? "active" : ""}`} onClick={() => setUtilityPanel("plugins")}><Puzzle size={15} />Plugins</button>
                 <button className={`sidebar-link ${utilityPanel === "settings" ? "active" : ""}`} onClick={() => setUtilityPanel("settings")}><Settings2 size={15} />Settings</button>
-                <button className={`sidebar-link ${lexedCodeActive ? "active" : ""}`} onClick={() => { setLexedCodeActive(true); setActiveTool("code"); setUtilityPanel(null); }}><Code2 size={15} /><span>Lexed Code</span></button>
+                <button className={`sidebar-link sidebar-code-link ${lexedCodeActive ? "active" : ""}`} onClick={() => { setLexedCodeActive(value => !value); setActiveTool(current => current === "code" ? null : "code"); setUtilityPanel(null); }} aria-pressed={lexedCodeActive}><Code2 size={15} /><span>Lexed Code</span></button>
               </div>
               <div className="sidebar-section">
                 <div className="section-label">
@@ -876,15 +993,38 @@ export default function Home() {
                   <MoreHorizontal size={14} />
                 </div>
                 {conversations.map(conversation => (
-                  <button
-                    key={conversation.id}
-                    className={`thread-item ${conversation.id === activeConversationId ? "active" : ""}`}
-                    onClick={() => setActiveConversationId(conversation.id)}
-                  >
-                    <MessageSquare size={15} />
-                    <span>{conversation.title}</span>
-                    <small>{conversation.time}</small>
-                  </button>
+                  <div className="thread-row" key={conversation.id}>
+                    {renamingConversationId === conversation.id ? (
+                      <form className="thread-rename-form" onSubmit={event => { event.preventDefault(); saveConversationRename(conversation.id); }}>
+                        <input aria-label={`Rename ${conversation.title}`} autoFocus maxLength={80} value={conversationTitleDraft} onChange={event => setConversationTitleDraft(event.target.value)} onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); setRenamingConversationId(null); } }} />
+                        <button type="submit" aria-label="Save chat name" title="Save"><Check size={13} /></button>
+                        <button type="button" aria-label="Cancel rename" title="Cancel" onClick={() => setRenamingConversationId(null)}><X size={13} /></button>
+                      </form>
+                    ) : (
+                      <>
+                        <button
+                          className={`thread-item ${conversation.id === activeConversationId ? "active" : ""}`}
+                          onClick={() => { setActiveConversationId(conversation.id); setChatMenuId(null); }}
+                          title={conversation.title}
+                        >
+                          <MessageSquare size={15} />
+                          <span className="thread-title">{conversation.title}</span>
+                          <small>{conversation.time}</small>
+                        </button>
+                        <div className="thread-actions">
+                          <button className="thread-options-trigger" aria-label={`Options for ${conversation.title}`} aria-haspopup="menu" aria-expanded={chatMenuId === conversation.id} aria-controls={`chat-menu-${conversation.id}`} onClick={() => setChatMenuId(current => current === conversation.id ? null : conversation.id)}>
+                            <MoreHorizontal size={16} />
+                          </button>
+                          {chatMenuId === conversation.id && (
+                            <div className="thread-action-menu" id={`chat-menu-${conversation.id}`} role="menu">
+                              <button role="menuitem" onClick={() => { setConversationTitleDraft(conversation.title); setRenamingConversationId(conversation.id); setChatMenuId(null); }}>Rename</button>
+                              <button className="danger" role="menuitem" onClick={() => deleteConversation(conversation)}>Delete chat</button>
+                            </div>
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </div>
                 ))}
               </div>
               <div className="sidebar-bottom">
@@ -926,8 +1066,11 @@ export default function Home() {
                 <span className="eyebrow-line" />
               </div>
               <h1>
-                Hello, <em>{user ? displayName : "there"}</em>
-                <span className="headline-dot">.</span>
+                {lexedCodeActive ? (
+                  <>Lexed <em>Code</em></>
+                ) : (
+                  <>Hello, <em>{user ? displayName : "there"}</em><span className="headline-dot">.</span></>
+                )}
               </h1>
               <p>Make the hard part legible.</p>
               {!user && (
@@ -956,6 +1099,33 @@ export default function Home() {
                         message.content
                       )}
                     </div>
+                    {message.agentMode && Boolean(message.agentSteps?.length) && (
+                      <div className="agent-activity" aria-label="Agent Mode activity" aria-live="polite">
+                        {message.agentSteps?.map(step => (
+                          <div className={`agent-activity-step ${step.status}`} key={step.step}>
+                            <span className="agent-step-number">{String(step.step).padStart(2, "0")}</span>
+                            <span className="agent-step-indicator">{step.status === "complete" ? <Check size={12} /> : step.status === "error" ? <X size={12} /> : <i />}</span>
+                            <span>{step.text}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {message.agentMode && Boolean(message.agentEvidence?.length) && (
+                      <section className="agent-context-visual" aria-label="What Lexed sees">
+                        <header><span>Lexed’s field of view</span><small>{message.agentEvidence?.length} sources</small></header>
+                        <div className="agent-context-grid">
+                          {message.agentEvidence?.slice(-4).map(item => {
+                            const href = safeAgentSourceUrl(item.url);
+                            return <article className="agent-context-card" key={`${item.step}-${item.url}`}>
+                              <small><span>STEP {String(item.step).padStart(2, "0")}</span><span>{item.domain}</span></small>
+                              <strong>{item.title}</strong>
+                              <p>{item.summary || "Lexed opened this source; no preview text was returned."}</p>
+                              {href && <a href={href} target="_blank" rel="noreferrer"><Link2 size={11} /> Open source</a>}
+                            </article>;
+                          })}
+                        </div>
+                      </section>
+                    )}
                     {message.role === "assistant" && message.continuable && <button className="continue-generation" onClick={() => void handleContinue(activeConversation.id, message)} disabled={isThinking}><Sparkles size={14} /> Continue Generating</button>}
                   </div>
                 </motion.article>
@@ -1125,10 +1295,11 @@ export default function Home() {
               {activeTool && activeTool !== "upload" && (
                 <div className="active-mode-pill">
                   <span className={`mode-dot ${activeTool}`} />{" "}
-                  {TOOLS.find(tool => tool.id === activeTool)?.label}
+                  {activeTool === "code" ? "Lexed Code" : TOOLS.find(tool => tool.id === activeTool)?.label}
                   <button
                     onClick={() => {
                       setActiveTool(null);
+                      setLexedCodeActive(false);
                     }}
                   >
                     <X size={12} />
@@ -1198,7 +1369,12 @@ export default function Home() {
                     {liveError && <div className="live-chat-error">{liveError}</div>}
                     <button
                       className={`send-button ${isThinking ? "stop" : ""}`}
-                      onClick={() => isThinking ? setIsThinking(false) : void handleSend()}
+                      onClick={() => {
+                        if (isThinking) {
+                          if (agentAbortRef.current) agentAbortRef.current.abort();
+                          else setIsThinking(false);
+                        } else void handleSend();
+                      }}
                       aria-label={isThinking ? "Stop generating" : "Send message"}
                     >
                       {isThinking ? <Square size={15} fill="currentColor" /> : <Send size={16} />}

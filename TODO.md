@@ -1,0 +1,29 @@
+
+
+## 9. Live MCP, provider calls, and integrations
+
+- [x] The owner can add an MCP server with an endpoint, HTTP/SSE transport, optional authentication headers, and enabled state; auth headers are encrypted at rest and never returned to the browser.
+- [x] The Admin MCP console's “Test connection / Refresh tools” action uses `@modelcontextprotocol/sdk`, attempts `StreamableHTTPClientTransport` with `SSEClientTransport` fallback, calls `client.listTools()`, and displays each live tool's name and description.
+- [x] Every chat and Deep Research model turn discovers tools from all enabled Admin Vault MCP servers, strips `$schema`, `additionalProperties`, and unsupported schema keywords for Gemini function declarations, executes Gemini function calls on the matching MCP client, sends function responses back, and repeats until a final Lexed response is produced.
+- [x] Each system prompt reports currently connected MCP server names and tool names, or explicitly says “Active MCP Servers: None”.
+- [x] Gemini, Groq, Composio, and Tavily API keys are read from separate server-only runtime secret slots and are not included in source code, browser responses, or the delivered archive.
+- [x] The sidebar exposes Settings, Plugins, and Connections; Settings shows model/thinking defaults and provider readiness, Plugins lists Composio toolkits and initiates hosted authorization, and Connections displays only the signed-in user's Composio accounts.
+
+## 10. Bottom-bar model and thinking selector
+
+- [x] Keep the AI name locked as **Lexed**. Clicking the model pill arrow opens the Liquid Glass menu upward above the prompt bar. List exactly `Jaer 4.5`, `Jaer 4.8`, `Maer 3.6`, `Maer 4.3`, `Nore 5.1`, `Nore 5.2`, and `Soka 5.5` in that order, with a checkmark on the active model.
+- [x] Directly below `Soka 5.5`, after a glass divider, show a Thinking row with the active level and multiplier plus an expansion arrow. Offer `Low 1x`, `Medium 2x`, `High 3x`, `Max 5x` (“Uses 5x tokens”), and `Extreme 10x` (“Uses 10x tokens”). Both model and thinking selections immediately update the live chat request.
+
+## 11. Multi-provider thinking and Deep Research
+
+- [x] Keep separate server-side Google AI Studio (`generativelanguage.googleapis.com`) and Groq (`https://api.groq.com/openai/v1/chat/completions`, bearer authorization) credential slots without removing other configured keys. Provide owner-protected Google live-call testing and Groq model synchronization (`GET https://api.groq.com/openai/v1/models`) plus live-call testing; never return credentials or completion text to the browser.
+- [x] Low runs one fast pass on the selected engine's primary provider. Medium runs Drafter A then Verifier B. High, Max, and Extreme alternate Google and Groq across Drafter, Adversarial Critic, and Final Synthesizer. Fall back to a configured provider when another key is unavailable.
+- [x] Use Tavily Search (`https://api.tavily.com/search`) only when Deep Research is enabled, never for normal chats. In Max and Extreme Deep Research, a critic-triggered second targeted Tavily search runs only when a material conflict or unanswered sub-question/gap is explicitly detected.
+
+
+## 12. Lexed Code multi-file workspace
+
+- [x] **Sidebar, launch, and code context:** Add Lexed Code to the existing sidebar's `+` menu with the description “Multi-file architecture & work-stealing subagent swarm”; auto-activate Lexed Code when the composer starts with `/code `; show a frosted-glass Lexed Code header; order sidebar entries as Connections, Plugins, Settings, Lexed Code, then Chats. Add an optional **GitHub Token (Read-Only)** field in the Admin Vault; when a referenced repository/file is supplied, use the token only server-side to fetch repository trees and file contents from the user's repositories. When a `.glb` file is attached, parse its binary glTF JSON chunk in the browser and pass exact bone/joint/node names, animation clip names, mesh names, and bounding-box dimensions into the code prompt.
+- [ ] **Phase 0 — orchestrator and shared contract:** When `lexedCode === true`, use Nore 5.2 via Google AI Studio (`gemini-4-neon` per the requested route) with high thinking to analyze the prompt and return an ordered JSON Task Board of 4–8 atomic file/module tasks. Each task contains `id`, `title`, `targetFile`, `engine: "ai_studio" | "groq"`, `dependsOn`, and `status: "pending"`. The phase also returns a strict Shared Interface & Export Contract naming exact exported classes, function signatures, event names, and shared types so parallel modules connect without mismatches.
+- [x] **Phase 1 — work-stealing swarm:** Spawn three concurrent asynchronous loops named Worker 1, Worker 2, and Worker 3. A synchronous `claimNextTask()` lock lets a worker claim only a `pending` task whose dependencies are all `done`. After completing a task, a worker writes its file output to shared build state and immediately claims the next available task until none remain. Heavy module/engine generation uses Google AI Studio with `maxOutputTokens: 65536`; fast helper/research/verification tasks use Groq `openai/gpt-oss-120b` and automatically fall back to Google AI Studio on HTTP 429. Make Tavily `/search` and `/extract` available to workers only for checking current library/API documentation before coding.
+- [x] **Phase 2 — integration audit, telemetry, and IDE drawer:** After tasks finish, run a final Integration Auditor using Groq `openai/gpt-oss-120b` plus Nore 5.2 to check all cross-file imports, exports, and types. Stream real-time `type: "swarm_event"` telemetry with the Task Board and each worker's claimed/completed modules. Render generated files in a matte-black Liquid Glass IDE Drawer with a file tree, per-file Copy, Download ZIP, Bundle into Single HTML for standalone web games/apps, and a Live Sandbox Preview iframe. Capture `window.onerror` and `console.error` from the iframe and provide a one-click Auto-Fix Error action.

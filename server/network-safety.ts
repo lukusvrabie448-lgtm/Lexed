@@ -103,27 +103,27 @@ export async function assertSafeAgentTargetUrl(value: string) {
   try {
     url = new URL(value);
   } catch {
-    throw new Error("Agent Mode URLs must be valid public HTTPS URLs.");
+    throw new Error("Tavily target must be a valid public URL.");
   }
-  if (url.protocol !== "https:" || url.username || url.password || url.hash) {
-    throw new Error("Agent Mode may extract only HTTPS URLs without credentials or fragments.");
-  }
-  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
-  if (!host || host === "localhost" || host.endsWith(".local") || host === "metadata.google.internal") {
-    throw new Error("Agent Mode cannot extract local or metadata URLs.");
+  if (url.username || url.password || url.hash) throw new Error("Tavily target URLs cannot contain credentials or fragments.");
+  if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error("Tavily targets must use HTTP or HTTPS.");
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (host === "localhost" || host.endsWith(".local") || host === "metadata.google.internal") {
+    throw new Error("Local network and cloud metadata targets are not allowed.");
   }
   if (isIP(host)) {
-    if (!isPublicIpAddress(host)) throw new Error("Agent Mode cannot extract private, reserved, or link-local IP addresses.");
+    if (!isPublicIpAddress(host)) throw new Error("Private, reserved, and link-local Tavily targets are not allowed.");
     return url.toString();
   }
   let addresses: Array<{ address: string; family: number }>;
   try {
     addresses = await lookup(host, { all: true, verbatim: true });
   } catch {
-    throw new Error("Agent Mode URL hostname could not be resolved.");
+    throw new Error("Tavily target hostname could not be resolved.");
   }
   if (!addresses.length || addresses.some(entry => !isPublicIpAddress(entry.address))) {
-    throw new Error("Agent Mode URLs must resolve only to public IP addresses.");
+    throw new Error("Tavily targets must resolve only to public IP addresses.");
   }
   return url.toString();
 }
+

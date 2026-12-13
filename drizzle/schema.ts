@@ -4,7 +4,6 @@ import {
   mysqlTable,
   text,
   timestamp,
-  uniqueIndex,
   varchar,
 } from "drizzle-orm/mysql-core";
 
@@ -86,15 +85,8 @@ export const mcpServers = mysqlTable("mcp_servers", {
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
 });
 
-export const githubVault = mysqlTable("github_vault", {
-  id: int("id").autoincrement().primaryKey(),
-  ownerUserId: int("ownerUserId").notNull(),
-  encryptedToken: text("encryptedToken").notNull(),
-  createdAt: timestamp("createdAt").defaultNow().notNull(),
-  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
-}, table => ({ ownerUnique: uniqueIndex("github_vault_owner_unique").on(table.ownerUserId) }));
-
 export type User = typeof users.$inferSelect;
 export type InsertUser = typeof users.$inferInsert;
 export type TokenBalance = typeof tokenBalances.$inferSelect;
 export type UserMemory = typeof userMemories.$inferSelect;
+

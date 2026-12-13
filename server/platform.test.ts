@@ -60,3 +60,4 @@ describe("current platform integration", () => {
     await expect(jwtVerify(token, secret, { maxTokenAge: "7d" })).resolves.toBeDefined();
   });
 });
+

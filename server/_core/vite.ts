@@ -3,21 +3,16 @@ import fs from "fs";
 import { type Server } from "http";
 import { nanoid } from "nanoid";
 import path from "path";
-import { createServer as createViteServer } from "vite";
-import viteConfig from "../../vite.config";
 
-export async function setupVite(app: Express, server: Server) {
-  const serverOptions = {
-    middlewareMode: true,
-    hmr: { server },
-    allowedHosts: true as const,
-  };
-
+export async function setupVite(app: Express, _server: Server) {
+  const { createServer: createViteServer } = await import("vite");
   const vite = await createViteServer({
-    ...viteConfig,
-    configFile: false,
-    // Keep the file-serving limits of vite.config.ts; only the options above differ here.
-    server: { ...viteConfig.server, ...serverOptions },
+    server: {
+      middlewareMode: true,
+      hmr: false,
+      watch: null,
+      allowedHosts: true as const,
+    },
     appType: "custom",
   });
 
@@ -26,14 +21,11 @@ export async function setupVite(app: Express, server: Server) {
     const url = req.originalUrl;
 
     try {
-      const clientTemplate = path.resolve(
-        import.meta.dirname,
-        "../..",
-        "client",
-        "index.html"
-      );
+      const cwdTemplate = path.resolve(process.cwd(), "client", "index.html");
+      const clientTemplate = fs.existsSync(cwdTemplate)
+        ? cwdTemplate
+        : path.resolve(import.meta.dirname, "../..", "client", "index.html");
 
-      // always reload the index.html file from disk incase it changes
       let template = await fs.promises.readFile(clientTemplate, "utf-8");
       template = template.replace(
         `src="/src/main.tsx"`,
@@ -49,10 +41,10 @@ export async function setupVite(app: Express, server: Server) {
 }
 
 export function serveStatic(app: Express) {
-  const distPath =
-    process.env.NODE_ENV === "development"
-      ? path.resolve(import.meta.dirname, "../..", "dist", "public")
-      : path.resolve(import.meta.dirname, "public");
+  const cwdDist = path.resolve(process.cwd(), "dist");
+  const distPath = fs.existsSync(cwdDist)
+    ? cwdDist
+    : path.resolve(import.meta.dirname, "../..", "dist");
   if (!fs.existsSync(distPath)) {
     console.error(
       `Could not find the build directory: ${distPath}, make sure to build the client first`
@@ -61,12 +53,10 @@ export function serveStatic(app: Express) {
 
   app.use(express.static(distPath));
 
-  // the app's not-found page keeps a real 404 status for crawlers
   app.get("/404", (_req, res) => {
     res.status(404).sendFile(path.resolve(distPath, "index.html"));
   });
 
-  // fall through to index.html if the file doesn't exist
   app.use("*", (_req, res) => {
     res.sendFile(path.resolve(distPath, "index.html"));
   });

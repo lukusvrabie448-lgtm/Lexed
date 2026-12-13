@@ -1,0 +1,6 @@
+{
+  "name": "Lexed",
+  "description": "Matte-black Liquid Glass AI workspace with Google Sign-In and real-time Firestore thread persistence.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

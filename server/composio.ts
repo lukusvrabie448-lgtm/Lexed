@@ -64,3 +64,11 @@ export async function createComposioConnectLink(userId: string, toolkitSlug: str
   if (!link.redirect_url) throw new Error("Composio did not return a connection URL.");
   return { redirectUrl: link.redirect_url, connectedAccountId: link.connected_account_id ?? null, expiresAt: link.expires_at ?? null };
 }
+
+export async function testComposioApiKey(): Promise<{ ok: true; toolkitsCount: number }> {
+  const data = await composioFetch("/toolkits?limit=5");
+  const count = Array.isArray(data?.items) ? data.items.length : 0;
+  return { ok: true, toolkitsCount: count };
+}
+
+

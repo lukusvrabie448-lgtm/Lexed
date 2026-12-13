@@ -1,0 +1,325 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Non-PII workspace profile and model preferences for an authenticated Lexed user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID matching the document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name shown inside the workspace.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "photoUrl": {
+          "type": "string",
+          "description": "Optional profile avatar URL.",
+          "maxLength": 500
+        },
+        "defaultModel": {
+          "type": "string",
+          "description": "Preferred default AI model alias or ID.",
+          "enum": ["Jaer 4.5", "Jaer 4.8", "Maer 3.6", "Maer 4.3", "Nore 5.1", "Nore 5.2", "Soka 5.5", "gemini-4-hydrogen", "gemini-3.1-flash-lite", "openai/gpt-oss-120b"]
+        },
+        "defaultThinkingTier": {
+          "type": "string",
+          "description": "Default reasoning depth tier.",
+          "enum": ["Low", "Medium", "High", "Max", "Extreme"]
+        },
+        "byokEnabled": {
+          "type": "boolean",
+          "description": "Whether Bring Your Own Key unlimited mode is toggled."
+        },
+        "createdAt": {
+          "type": "object",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "object",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["uid", "displayName", "defaultModel", "defaultThinkingTier", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII and role record accessible only to the owning user or admin.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID matching parent userId.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified user email address isolated from public profile.",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "role": {
+          "type": "string",
+          "description": "Authorization role assigned at registration.",
+          "enum": ["member", "admin"]
+        },
+        "createdAt": {
+          "type": "object",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "object",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["uid", "email", "role", "createdAt", "updatedAt"]
+    },
+    "WorkspaceThread": {
+      "title": "WorkspaceThread",
+      "description": "A Lexed workspace conversation or agent session thread owned by a user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the thread owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Thread title displayed in the sidebar.",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "model": {
+          "type": "string",
+          "description": "Selected model for this thread.",
+          "enum": ["Jaer 4.5", "Jaer 4.8", "Maer 3.6", "Maer 4.3", "Nore 5.1", "Nore 5.2", "Soka 5.5", "gemini-4-hydrogen", "gemini-3.1-flash-lite", "openai/gpt-oss-120b"]
+        },
+        "thinkingTier": {
+          "type": "string",
+          "description": "Selected reasoning tier.",
+          "enum": ["Low", "Medium", "High", "Max", "Extreme"]
+        },
+        "mode": {
+          "type": "string",
+          "description": "Workspace execution mode.",
+          "enum": ["chat", "agent", "code", "research", "image", "video"]
+        },
+        "status": {
+          "type": "string",
+          "description": "Lifecycle status of the thread; archived is terminal for standard writes.",
+          "enum": ["active", "archived"]
+        },
+        "messageCount": {
+          "type": "number",
+          "description": "Total persisted messages inside the thread."
+        },
+        "lastMessagePreview": {
+          "type": "string",
+          "description": "Truncated preview of the latest message.",
+          "maxLength": 240
+        },
+        "createdAt": {
+          "type": "object",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "object",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "model",
+        "thinkingTier",
+        "mode",
+        "status",
+        "messageCount",
+        "lastMessagePreview",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ThreadMessage": {
+      "title": "ThreadMessage",
+      "description": "Individual prompt or response message belonging to a workspace thread.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the thread and message owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "threadId": {
+          "type": "string",
+          "description": "Parent WorkspaceThread document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "role": {
+          "type": "string",
+          "description": "Sender role.",
+          "enum": ["user", "assistant"]
+        },
+        "content": {
+          "type": "string",
+          "description": "Message markdown or plain text body.",
+          "minLength": 1,
+          "maxLength": 16000
+        },
+        "model": {
+          "type": "string",
+          "description": "Model selected when message was created.",
+          "enum": ["Jaer 4.5", "Jaer 4.8", "Maer 3.6", "Maer 4.3", "Nore 5.1", "Nore 5.2", "Soka 5.5", "gemini-4-hydrogen", "gemini-3.1-flash-lite", "openai/gpt-oss-120b"]
+        },
+        "thinkingTier": {
+          "type": "string",
+          "description": "Reasoning tier selected when message was created.",
+          "enum": ["Low", "Medium", "High", "Max", "Extreme"]
+        },
+        "createdAt": {
+          "type": "object",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": ["ownerId", "threadId", "role", "content", "model", "thinkingTier", "createdAt"]
+    },
+    "CreditAccount": {
+      "title": "CreditAccount",
+      "description": "Daily free credits wallet (500/day) and BYOK mode flag for a Lexed user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "balance": {
+          "type": "number",
+          "description": "Remaining daily credits (0-500)."
+        },
+        "dailyAllowance": {
+          "type": "number",
+          "description": "Daily free credit allowance (500)."
+        },
+        "byokEnabled": {
+          "type": "boolean",
+          "description": "Whether Bring Your Own Key unlimited mode is enabled."
+        },
+        "lastResetAt": {
+          "type": "object",
+          "description": "Timestamp of last 24h credit refresh."
+        },
+        "updatedAt": {
+          "type": "object",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["uid", "balance", "dailyAllowance", "byokEnabled", "lastResetAt", "updatedAt"]
+    },
+    "CreditLedgerEntry": {
+      "title": "CreditLedgerEntry",
+      "description": "Immutable usage and auto-refund audit log entry synced atomically with CreditAccount.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the account owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "tool": {
+          "type": "string",
+          "description": "Tool or mode executed.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "model": {
+          "type": "string",
+          "description": "Model label used for the run.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "delta": {
+          "type": "number",
+          "description": "Signed credit change (-20 to +20)."
+        },
+        "balanceAfter": {
+          "type": "number",
+          "description": "Remaining balance after entry."
+        },
+        "status": {
+          "type": "string",
+          "description": "Ledger state.",
+          "enum": ["reserved", "settled", "refunded", "byok", "reset"]
+        },
+        "note": {
+          "type": "string",
+          "description": "Human-readable ledger note such as Refunded — Upstream Error.",
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "object",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": ["ownerId", "tool", "model", "delta", "balanceAfter", "status", "note", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "User workspace profile and preferences (non-PII)."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": {
+        "$ref": "#/entities/UserPrivateInfo"
+      },
+      "description": "Isolated PII document (/users/{userId}/private/info) holding verified email and immutable member role."
+    },
+    "/users/{userId}/threads/{threadId}": {
+      "schema": {
+        "$ref": "#/entities/WorkspaceThread"
+      },
+      "description": "User-owned workspace threads."
+    },
+    "/users/{userId}/threads/{threadId}/messages/{messageId}": {
+      "schema": {
+        "$ref": "#/entities/ThreadMessage"
+      },
+      "description": "Messages belonging to a specific workspace thread, synced atomically with parent thread metadata."
+    },
+    "/users/{userId}/credits/{docId}": {
+      "schema": {
+        "$ref": "#/entities/CreditAccount"
+      },
+      "description": "Daily credit allowance wallet (/users/{userId}/credits/account)."
+    },
+    "/users/{userId}/creditLedger/{entryId}": {
+      "schema": {
+        "$ref": "#/entities/CreditLedgerEntry"
+      },
+      "description": "Immutable credit deduction and auto-refund audit history."
+    }
+  }
+}

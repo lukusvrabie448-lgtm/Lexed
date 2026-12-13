@@ -1,11 +1,25 @@
 import { invokeLLM } from "./_core/llm";
 import { activeMcpPrompt, callMcpFunction, closeMcpConnections, connectEnabledMcpServers, geminiFunctionDeclarations, type ActiveMcpSet } from "./mcp";
+import {
+  fetchGoogleAIStudio,
+  GoogleTransientError,
+  isGoogleDailyQuotaExhausted,
+  isGoogleTransientStatus,
+  markGoogleModelCooldown,
+  orderGoogleCandidateModels,
+} from "./google-resilience";
+import { getGeminiKeyPool, getGroqApiKey, getGroqKeyPool, getTavilyApiKey, getTavusApiKey } from "./runtime-keys";
+import {
+  formatAttachmentTextContext,
+  hasBinaryMediaAttachments,
+  toGeminiAttachmentParts,
+  type LexedAttachmentPayload,
+} from "../shared/attachments";
 
 type ChatRole = "system" | "user" | "assistant";
-type ChatMessage = { role: ChatRole; content: string };
-type ProviderOptions = { ownerUserId: number; messages: ChatMessage[]; alias?: string; maxTokens?: number; thinking?: string };
+export type ChatMessage = { role: ChatRole; content: string; attachments?: LexedAttachmentPayload[] };
+type ProviderOptions = { ownerUserId: number; messages: ChatMessage[]; alias?: string; maxTokens?: number; thinking?: string; enableMcp?: boolean };
 type ExternalProvider = "google" | "groq";
-export type LexedCodeEngine = "ai_studio" | "groq";
 export type LexedStreamHandlers = { onText: (text: string) => void; onStatus?: (text: string) => void };
 export type LexedStreamResult = { text: string; finishReason: string; streamed: boolean };
 
@@ -16,9 +30,41 @@ function injectMcpStatus(messages: ChatMessage[], set: ActiveMcpSet): ChatMessag
   return messages.map((message, index) => index === firstSystem ? { ...message, content: `${message.content}\n\n${status}` } : message);
 }
 
-function geminiModel(alias?: string) {
-  if (alias === "Nore 5.2") return process.env.GEMINI_MODEL_PRO?.trim() || "gemini-2.5-pro";
-  return process.env.GEMINI_MODEL_FAST?.trim() || "gemini-2.5-flash";
+export const DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen";
+export const DEFAULT_FAST_GEMINI_MODEL = "gemini-3.1-flash-lite";
+
+function normalizeGeminiTextModel(candidate: string | undefined, fallback: string) {
+  const trimmed = candidate?.trim();
+  if (!trimmed) return fallback;
+  if (
+    trimmed === "gemini-3.8-flash" ||
+    trimmed === "gemini-4-neon" ||
+    trimmed === "gemini-4-carbon" ||
+    trimmed === "gemini-4-argon" ||
+    /^gemini-(1\.5|2\.0|2\.5)-/.test(trimmed)
+  ) {
+    return fallback;
+  }
+  return trimmed;
+}
+
+export function geminiModel(alias?: string, env: NodeJS.ProcessEnv = process.env) {
+  if (
+    alias === "Nore 5.2" ||
+    alias === "Nore 5.1" ||
+    alias === "Soka 5.5" ||
+    alias === "Jaer 4.8"
+  ) {
+    return normalizeGeminiTextModel(env.GEMINI_MODEL_PRO, DEFAULT_GEMINI_MODEL);
+  }
+  return normalizeGeminiTextModel(env.GEMINI_MODEL_FAST, DEFAULT_FAST_GEMINI_MODEL);
+}
+
+export function geminiAgentModel(env: NodeJS.ProcessEnv = process.env) {
+  return normalizeGeminiTextModel(
+    env.GEMINI_AGENT_MODEL?.trim() || env.GEMINI_MODEL_FAST?.trim(),
+    DEFAULT_FAST_GEMINI_MODEL
+  );
 }
 
 export function groqModel(alias?: string, env: NodeJS.ProcessEnv = process.env) {
@@ -26,7 +72,7 @@ export function groqModel(alias?: string, env: NodeJS.ProcessEnv = process.env) 
   return env.GROQ_MODEL?.trim() || "openai/gpt-oss-120b";
 }
 
-const GROQ_MODEL_BUCKETS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"];
+const GROQ_MODEL_BUCKETS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b"];
 const GROQ_MAX_COMPLETION_TOKENS = 2500;
 const GROQ_MAX_INPUT_BYTES = 5000;
 
@@ -95,20 +141,66 @@ function retryAfterSeconds(response: Response) {
   return Number.isFinite(timestamp) ? (timestamp - Date.now()) / 1000 : null;
 }
 
-function groqChatFailure(model: string, status: number) {
-  return status === 404
-    ? new Error(`Groq model "${model}" is unavailable (404). Use Admin Vault → Sync Models to select a current model.`)
-    : new Error(`Groq request failed (${status}).`);
+const invalidGroqApiKeys = new Set<string>();
+let geminiPoolCursor = 0;
+let groqPoolCursor = 0;
+
+function orderedGeminiKeys(): string[] {
+  const pool = getGeminiKeyPool();
+  if (pool.length <= 1) return pool;
+  const start = geminiPoolCursor % pool.length;
+  geminiPoolCursor = (geminiPoolCursor + 1) % pool.length;
+  return [...pool.slice(start), ...pool.slice(0, start)];
+}
+
+function orderedGroqKeys(): string[] {
+  const pool = getGroqKeyPool().filter(key => !invalidGroqApiKeys.has(key));
+  if (pool.length <= 1) return pool;
+  const start = groqPoolCursor % pool.length;
+  groqPoolCursor = (groqPoolCursor + 1) % pool.length;
+  return [...pool.slice(start), ...pool.slice(0, start)];
+}
+
+function isGroqAuthFailure(status: number, detail = "") {
+  return (
+    status === 401 ||
+    status === 403 ||
+    /invalid api key|unauthorized|authentication/i.test(detail)
+  );
+}
+
+function groqChatFailure(model: string, status: number, detail?: string) {
+  if (status === 404) {
+    return new Error(`Groq model "${model}" is unavailable (404). Use Admin Vault → Sync Models to select a current model.`);
+  }
+  return new Error(detail ? `Groq request failed (${status}): ${detail}` : `Groq request failed (${status}).`);
 }
 
 export function configuredProviders(env: NodeJS.ProcessEnv = process.env): ExternalProvider[] {
-  return [ ...(env.GEMINI_API_KEY?.trim() ? ["google" as const] : []), ...(env.GROQ_API_KEY?.trim() ? ["groq" as const] : []) ];
+  if (env === process.env) {
+    return [
+      ...(getGeminiKeyPool().length > 0 ? ["google" as const] : []),
+      ...(orderedGroqKeys().length > 0 ? ["groq" as const] : []),
+    ];
+  }
+  const groqKey = env.GROQ_API_KEY?.trim();
+  const groqUsable = Boolean(groqKey && !invalidGroqApiKeys.has(groqKey));
+  return [ ...(env.GEMINI_API_KEY?.trim() ? ["google" as const] : []), ...(groqUsable ? ["groq" as const] : []) ];
 }
 
-export function providerPassPlan(alias: string | undefined, thinking: string, env: NodeJS.ProcessEnv = process.env): ExternalProvider[] {
+export function messagesHaveBinaryMedia(messages: ChatMessage[]): boolean {
+  return messages.some(message => hasBinaryMediaAttachments(message.attachments));
+}
+
+export function providerPassPlan(
+  alias: string | undefined,
+  thinking: string,
+  env: NodeJS.ProcessEnv = process.env,
+  hasMedia = false
+): ExternalProvider[] {
   const available = configuredProviders(env);
   if (!available.length) return [];
-  const preferred: ExternalProvider = alias?.startsWith("Jaer") ? "groq" : "google";
+  const preferred: ExternalProvider = alias === "Jaer 4.5" && !hasMedia ? "groq" : "google";
   const first = available.includes(preferred) ? preferred : available[0];
   if (thinking === "Low") return [first];
   const second = available.find(provider => provider !== first) ?? first;
@@ -116,11 +208,48 @@ export function providerPassPlan(alias: string | undefined, thinking: string, en
   return [first, second, first];
 }
 
-function toGeminiContents(messages: ChatMessage[]) {
-  return messages.filter(message => message.role !== "system").map(message => ({
-    role: message.role === "assistant" ? "model" : "user",
-    parts: [{ text: message.content }],
-  }));
+export function geminiThinkingConfig(model: string, thinking?: string) {
+  if (model !== "gemini-4-hydrogen") return undefined;
+  const normalized = (thinking || "High").toLowerCase();
+  const thinkingLevel =
+    normalized === "low"
+      ? "LOW"
+      : normalized === "medium"
+        ? "MEDIUM"
+        : normalized === "max" || normalized === "extreme"
+          ? "XHIGH"
+          : "HIGH";
+  return { thinkingLevel };
+}
+
+export function extractGeminiOutputText(parts: unknown[]): string {
+  if (!Array.isArray(parts)) return "";
+  return parts
+    .filter((part: any) => part && part.thought !== true && typeof part.text === "string")
+    .map((part: any) => part.text as string)
+    .join("")
+    .trim();
+}
+
+export function toGeminiContents(messages: ChatMessage[]) {
+  return messages
+    .filter(message => message.role !== "system")
+    .map(message => {
+      const parts: Array<Record<string, unknown>> = [];
+      if (message.content) {
+        parts.push({ text: message.content });
+      }
+      if (message.attachments?.length) {
+        parts.push(...toGeminiAttachmentParts(message.attachments));
+      }
+      if (parts.length === 0) {
+        parts.push({ text: "" });
+      }
+      return {
+        role: message.role === "assistant" ? "model" : "user",
+        parts,
+      };
+    });
 }
 
 function firstSystemMessage(messages: ChatMessage[]) {
@@ -128,33 +257,78 @@ function firstSystemMessage(messages: ChatMessage[]) {
 }
 
 async function requestGemini(messages: ChatMessage[], set: ActiveMcpSet, options: ProviderOptions) {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) throw new Error("Google provider is not configured.");
+  const keys = orderedGeminiKeys();
+  if (!keys.length) throw new Error("Google provider is not configured.");
   const model = geminiModel(options.alias);
   const contents = toGeminiContents(messages);
   const declarations = geminiFunctionDeclarations(set);
   const maxRounds = 8;
 
+  const candidateModels = orderGoogleCandidateModels([
+    model,
+    model === DEFAULT_FAST_GEMINI_MODEL ? DEFAULT_GEMINI_MODEL : DEFAULT_FAST_GEMINI_MODEL,
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-lite-latest",
+  ]);
+  let activeModel = candidateModels[0] || model;
+
   for (let round = 0; round <= maxRounds; round += 1) {
+    const activeThinkingConfig = geminiThinkingConfig(activeModel, options.thinking);
+    const generationConfig: Record<string, unknown> = {
+      maxOutputTokens: 65536,
+      ...(activeThinkingConfig ? { thinkingConfig: activeThinkingConfig } : {}),
+    };
     const requestBody: Record<string, unknown> = {
       systemInstruction: { parts: [{ text: firstSystemMessage(messages) }] },
       contents,
-      generationConfig: { maxOutputTokens: 65536, ...(options.thinking === "High" || options.thinking === "Max" || options.thinking === "Extreme" ? { thinkingConfig: { thinkingBudget: 24576 } } : {}) },
+      generationConfig,
     };
     if (declarations.length) requestBody.tools = [{ functionDeclarations: declarations }];
-    const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
-      body: JSON.stringify(requestBody),
-      signal: AbortSignal.timeout(300000),
-    });
-    const payload = await response.json().catch(() => ({})) as any;
-    if (!response.ok) throw new Error(`Google request failed (${response.status}).`);
+    let response: Response | undefined;
+    let payload: any = {};
+    const tryOrder = orderGoogleCandidateModels([activeModel, ...candidateModels]);
+    outerLoop: for (const candidateModel of tryOrder) {
+      activeModel = candidateModel;
+      const bodyWithModelConfig = {
+        ...requestBody,
+        generationConfig: {
+          maxOutputTokens: 65536,
+          ...(geminiThinkingConfig(candidateModel, options.thinking) ? { thinkingConfig: geminiThinkingConfig(candidateModel, options.thinking) } : {}),
+        },
+      };
+      for (const apiKey of keys) {
+        try {
+          response = await fetchGoogleAIStudio(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(candidateModel)}:generateContent`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
+            body: JSON.stringify(bodyWithModelConfig),
+            signal: AbortSignal.timeout(candidateModel === DEFAULT_FAST_GEMINI_MODEL ? 18000 : 90000),
+          });
+        } catch (err) {
+          if (err instanceof Error && err.name === "TimeoutError") {
+            continue;
+          }
+          throw err;
+        }
+        payload = await response.json().catch(() => ({})) as any;
+        if (response.ok) break outerLoop;
+        const detail = typeof payload?.error?.message === "string" ? payload.error.message : "";
+        if (isGoogleTransientStatus(response.status)) {
+          continue;
+        }
+        throw new Error(`Google request failed (${response.status}).`);
+      }
+      markGoogleModelCooldown(candidateModel, 90_000);
+    }
+    if (!response || !response.ok) {
+      throw new GoogleTransientError((response?.status === 503 ? 503 : 429), "Google request");
+    }
     const candidate = payload?.candidates?.[0];
     const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
     const calls = parts.filter((part: any) => part?.functionCall?.name);
     if (!calls.length) {
-      const output = parts.map((part: any) => typeof part?.text === "string" ? part.text : "").join("").trim();
+      const output = extractGeminiOutputText(parts);
       if (output) return output;
       if (round === maxRounds) break;
       return "Lexed completed the pass but returned no text. Try the same prompt again.";
@@ -177,19 +351,26 @@ async function requestGemini(messages: ChatMessage[], set: ActiveMcpSet, options
   throw new Error("Google returned no final answer after MCP execution.");
 }
 
-async function requestGroq(messages: ChatMessage[], set: ActiveMcpSet, options: ProviderOptions) {
-  const apiKey = process.env.GROQ_API_KEY?.trim();
-  if (!apiKey) throw new Error("Groq provider is not configured.");
+async function requestGroq(messages: ChatMessage[], set: ActiveMcpSet, options: ProviderOptions, modelOverride?: string) {
+  const keys = orderedGroqKeys();
+  if (!keys.length) throw new Error("Groq provider is not configured.");
   const declarations = [...set.bindings.values()].map(({ functionName, server, tool }) => ({
     type: "function",
     function: { name: functionName, description: `${server.record.name} — ${tool.description || tool.name}`.slice(0, 1000), parameters: sanitizeOpenAIJsonSchema(tool.inputSchema) },
   }));
-  const chatMessages: any[] = messages.map(message => ({ role: message.role === "assistant" ? "assistant" : message.role, content: message.content }));
-  const modelCandidates = groqRotationModels(groqModel(options.alias));
+  const chatMessages: any[] = messages.map(message => {
+    const attachmentContext = formatAttachmentTextContext(message.attachments);
+    const mergedContent = [message.content, attachmentContext].filter(Boolean).join("\n\n");
+    return {
+      role: message.role === "assistant" ? "assistant" : message.role,
+      content: mergedContent,
+    };
+  });
+  const modelCandidates = modelOverride ? [modelOverride] : groqRotationModels(groqModel(options.alias));
   for (let round = 0; round <= 8; round += 1) {
     const requestMessages = boundedGroqMessages(chatMessages, declarations);
-    const maxTokens = Math.max(1, Math.min(options.maxTokens ?? 1400, GROQ_MAX_COMPLETION_TOKENS));
-    const send = (model: string) => fetch("https://api.groq.com/openai/v1/chat/completions", {
+    const maxTokens = Math.max(1, Math.min(options.maxTokens ?? 2500, GROQ_MAX_COMPLETION_TOKENS));
+    const send = (model: string, apiKey: string) => fetch("https://api.groq.com/openai/v1/chat/completions", {
       method: "POST",
       headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
       body: JSON.stringify({ model, messages: requestMessages, max_tokens: maxTokens, ...(declarations.length ? { tools: declarations, tool_choice: "auto" } : {}) }),
@@ -198,22 +379,32 @@ async function requestGroq(messages: ChatMessage[], set: ActiveMcpSet, options: 
 
     let response: Response | undefined;
     let responseModel = modelCandidates[0];
-    for (let modelIndex = 0; modelIndex < modelCandidates.length; modelIndex += 1) {
+    let usedKey = keys[0];
+    outerGroq: for (let modelIndex = 0; modelIndex < modelCandidates.length; modelIndex += 1) {
       responseModel = modelCandidates[modelIndex];
-      response = await send(responseModel);
-      if (response.status === 429 && modelIndex === 0) {
-        const retryAfter = retryAfterSeconds(response);
-        if (retryAfter !== null && retryAfter <= 3) {
-          await new Promise(resolve => setTimeout(resolve, Math.max(0, retryAfter) * 1000));
-          response = await send(responseModel);
+      for (const apiKey of keys) {
+        usedKey = apiKey;
+        response = await send(responseModel, apiKey);
+        if (response.status === 429 && modelIndex === 0) {
+          const retryAfter = retryAfterSeconds(response);
+          if (retryAfter !== null && retryAfter <= 2.5) {
+            await new Promise(resolve => setTimeout(resolve, Math.max(0, retryAfter) * 1000));
+            response = await send(responseModel, apiKey);
+          }
         }
+        if (response.status !== 429) break outerGroq;
       }
-      if (response.status !== 429) break;
     }
     if (!response) throw new Error("Groq returned no response.");
     const payload = await response.json().catch(() => ({})) as any;
     if (response.status === 429) throw new GroqRateLimitError();
-    if (!response.ok) throw groqChatFailure(responseModel, response.status);
+    if (!response.ok) {
+      const detail = typeof payload?.error?.message === "string" ? payload.error.message : "";
+      if (isGroqAuthFailure(response.status, detail)) {
+        invalidGroqApiKeys.add(usedKey);
+      }
+      throw groqChatFailure(responseModel, response.status, detail);
+    }
     const message = payload?.choices?.[0]?.message;
     const calls = Array.isArray(message?.tool_calls) ? message.tool_calls : [];
     if (!calls.length) return typeof message?.content === "string" ? message.content : "Lexed completed the pass but returned no text.";
@@ -237,7 +428,30 @@ async function requestExternal(provider: ExternalProvider, messages: ChatMessage
   return provider === "google" ? requestGemini(messages, set, options) : requestGroq(messages, set, options);
 }
 
+async function requestGoogleWithGroqFallback(messages: ChatMessage[], set: ActiveMcpSet, options: ProviderOptions, onStatus?: (text: string) => void) {
+  try {
+    return await requestGemini(messages, set, options);
+  } catch (error) {
+    if (!(error instanceof GoogleTransientError)) throw error;
+    onStatus?.("Contemplating…");
+    if (getGroqKeyPool().length > 0) {
+      try {
+        return await requestGroq(messages, set, options, "openai/gpt-oss-120b");
+      } catch {
+        // Fall through to fast Google route if Groq credentials or limits fail.
+      }
+    }
+    if (geminiModel(options.alias) !== DEFAULT_FAST_GEMINI_MODEL && getGeminiKeyPool().length > 0) {
+      return requestGemini(messages, set, { ...options, alias: "Maer 3.6" });
+    }
+    throw error;
+  }
+}
+
 async function requestManaged(messages: ChatMessage[], options: ProviderOptions) {
+  if (!process.env.MANUS_API_URL?.trim() || !process.env.MANUS_API_KEY?.trim()) {
+    throw new Error("Configure GEMINI_API_KEY or GROQ_API_KEY on the server to run Lexed responses.");
+  }
   const result = await invokeLLM({
     model: undefined,
     maxTokens: options.maxTokens ?? 1400,
@@ -250,14 +464,18 @@ async function requestManaged(messages: ChatMessage[], options: ProviderOptions)
   return "Lexed completed the pass but returned no text. Try the same prompt again.";
 }
 
-async function requestWithFallback(preferred: ExternalProvider, messages: ChatMessage[], set: ActiveMcpSet, options: ProviderOptions) {
+async function requestWithFallback(preferred: ExternalProvider, messages: ChatMessage[], set: ActiveMcpSet, options: ProviderOptions, onStatus?: (text: string) => void) {
   const providers = configuredProviders();
   const order = [preferred, ...providers.filter(provider => provider !== preferred)].filter((provider, index, values) => providers.includes(provider) && values.indexOf(provider) === index);
   if (!order.length) return requestManaged(messages, options);
   let lastError: unknown;
   let groqNeedsFallback = false;
   for (const provider of order) {
-    try { return await requestExternal(provider, messages, set, options); }
+    try {
+      return provider === "google"
+        ? await requestGoogleWithGroqFallback(messages, set, options, onStatus)
+        : await requestExternal(provider, messages, set, options);
+    }
     catch (error) {
       lastError = error;
       if (error instanceof GroqRateLimitError || error instanceof GroqInputBudgetError) groqNeedsFallback = true;
@@ -289,20 +507,33 @@ function originalUserPrompt(messages: ChatMessage[]) {
   return [...messages].reverse().find(message => message.role === "user")?.content ?? "";
 }
 
-const PASS_VALIDATION_INSTRUCTION = "Verify that the draft completely fulfills EVERY requirement of the Original User Request. Never replace a full working application/game with a summary, cheat sheet, or pseudo-code.";
+const PASS_VALIDATION_INSTRUCTION = "Verify that the draft completely fulfills EVERY requirement and domain context of the Original User Request. Never replace a full working application, presentation deck, or deliverable with a summary, cheat sheet, pseudo-code, or mismatched game/canvas.";
 
 function anchorReviewPass(messages: ChatMessage[], passInstruction: string, originalPrompt = originalUserPrompt(messages)): ChatMessage[] {
   const anchor = `Original User Request (verbatim):\n${originalPrompt}\n\nStrict instruction: ${PASS_VALIDATION_INSTRUCTION}\n\n${passInstruction}`;
   return [{ role: "system", content: anchor }, ...messages];
 }
 
+export function isCodingIntent(prompt: string, alias?: string) {
+  if (alias === "Jaer 4.8") return true;
+  return (
+    isFullCodeGenerationRequest(prompt) ||
+    /\b(?:debug|fix|refactor|typescript|javascript|react|node\.?js|express|python|sql|css|html|api|endpoint|function|class|component|algorithm|regex|shader|canvas|bug|stack trace|syntax error|type error|unit test)\b/i.test(prompt) ||
+    /```[\s\S]+```/.test(prompt)
+  );
+}
+
 function isFullCodeGenerationRequest(prompt: string) {
-  const action = /\b(?:build|create|generate|write|implement|scaffold|develop|make|code|convert|turn)\b/i.test(prompt);
+  const action = /\b(?:build|create|generate|write|implement|scaffold|develop|make|code|convert|turn|design|program|craft)\b/i.test(prompt);
   if (!action) return false;
-  const appOrGame = /\b(?:app(?:lication)?|game|website|web app)\b/i.test(prompt);
-  const codeArtifact = /\b(?:code|source|script|program|file|codebase)\b/i.test(prompt);
-  const longForm = /\b(?:full|complete|entire|whole|long|self-contained|from scratch)\b|\b\d{2,}\s*(?:lines|loc)\b/i.test(prompt);
-  return appOrGame || (codeArtifact && longForm);
+  const appOrGame = /\b(?:app(?:lication)?|game|website|web app|dashboard|calculator|editor|canvas|simulator|widget|landing page|slideshow|slide\s*deck|slides|presentation|pitch\s*deck|keynote|report|proposal|portfolio|brochure|briefing|showcase|deliverable)\b/i.test(prompt);
+  const codeArtifact = /\b(?:code|source|script|program|file|codebase|component|module|html|react|typescript|javascript|python|shader)\b/i.test(prompt);
+  const longForm = /\b(?:full|complete|entire|whole|long|self-contained|from scratch|production|interactive|working)\b|\b\d{2,}\s*(?:lines|loc|slides)\b/i.test(prompt);
+  return appOrGame || codeArtifact || longForm;
+}
+
+function isSingleHtmlArtifactPrompt(prompt: string) {
+  return /\bself-contained (?:interactive )?html\b|no markdown fences|inline css and javascript/i.test(prompt);
 }
 
 function isNonEmptyResponse(response: string) {
@@ -310,25 +541,27 @@ function isNonEmptyResponse(response: string) {
   return trimmed.length > 0 && !trimmed.startsWith("Lexed completed the pass but returned no text.");
 }
 
-async function generateByPasses(messages: ChatMessage[], set: ActiveMcpSet, options: ProviderOptions) {
+async function generateByPasses(messages: ChatMessage[], set: ActiveMcpSet, options: ProviderOptions, onStatus?: (text: string) => void) {
   const prompt = originalUserPrompt(messages);
-  const codeGeneration = isFullCodeGenerationRequest(prompt);
-  const googleOnly = codeGeneration || (options.maxTokens ?? 0) > 4000;
-  const plan = providerPassPlan(options.alias, options.thinking ?? "Low");
+  const codeGeneration = isCodingIntent(prompt, options.alias);
+  const singleHtmlArtifact = isSingleHtmlArtifactPrompt(prompt);
+  const hasMedia = messagesHaveBinaryMedia(messages);
+  const googleOnly = (hasMedia || codeGeneration || (options.maxTokens ?? 0) > 4000) && getGeminiKeyPool().length > 0;
+  const plan = providerPassPlan(options.alias, options.thinking ?? "Low", process.env, hasMedia);
   if (!plan.length && !googleOnly) return requestManaged(messages, options);
   const run = (index: number, passMessages: ChatMessage[]) => googleOnly
-    ? requestGemini(passMessages, set, options)
-    : requestWithFallback(plan[index] ?? plan[0], passMessages, set, options);
+    ? requestGoogleWithGroqFallback(passMessages, set, options, onStatus)
+    : requestWithFallback(plan[index] ?? plan[0], passMessages, set, options, onStatus);
   if ((options.thinking ?? "Low") === "Low") return run(0, messages);
 
-  const drafterMessages = addSystemInstruction(messages, "Drafter A: produce a complete, useful answer to the user. Do not mention internal review steps.");
+  const drafterMessages = addSystemInstruction(messages, "Drafter A: produce a complete, visually refined, context-accurate answer or interactive deliverable matching the user's exact request. Embed all provided visual asset URLs cleanly via <img> elements where applicable. Do not mention internal review steps.");
   let draft = "";
   try {
     draft = await run(0, drafterMessages);
   } catch { /* A failed draft is retried directly on Google below. */ }
   if (!isNonEmptyResponse(draft)) {
     try {
-      draft = await requestGemini(drafterMessages, set, options);
+      draft = await requestGoogleWithGroqFallback(drafterMessages, set, options, onStatus);
     } catch { /* Use the managed provider if Google cannot recover the draft. */ }
   }
   if (!isNonEmptyResponse(draft)) {
@@ -340,22 +573,24 @@ async function generateByPasses(messages: ChatMessage[], set: ActiveMcpSet, opti
   if (!isNonEmptyResponse(draft)) return "I couldn't produce a reliable draft this time. Please try again.";
 
   if (options.thinking === "Medium") {
-    const verifierMessages = anchorReviewPass(appendPass(messages, "assistant", draft), "Verifier B: independently check the draft against the user's request, correct errors and omissions, and return the polished final answer only.", prompt);
+    const verifierMessages = anchorReviewPass(appendPass(messages, "assistant", draft), "Verifier B: independently verify visual craft, domain alignment (e.g. widescreen slide deck layouts and real <img> assets for presentations—never blocky canvas games), every edge case, import, null check, and interactive control against the user's request. Fix any defects or omissions and return the polished complete final answer only.", prompt);
     try {
       const verified = await run(1, verifierMessages);
       return isNonEmptyResponse(verified) ? verified : draft;
     } catch { return draft; }
   }
 
-  const critiqueMessages = anchorReviewPass(appendDraftContext(appendPass(messages, "assistant", draft), draft), "Adversarial Critic: scrutinize the draft for factual errors, unsupported assumptions, ambiguity, omissions, and counterarguments. Return concise actionable critique only; do not answer the user.", prompt);
+  const critiqueMessages = anchorReviewPass(appendDraftContext(appendPass(messages, "assistant", draft), draft), "Adversarial Critic: scrutinize the draft for domain mismatch (e.g., building a blocky canvas game when asked for a slideshow or report), missing embedded visual assets, weak typography/spacing, syntax bugs, missing imports/exports, incomplete stubs/placeholders, and omissions. Return concise actionable critique only; do not answer the user.", prompt);
   let critique = "";
   try { critique = await run(1, critiqueMessages); }
   catch { return draft; }
   if (!isNonEmptyResponse(critique)) return draft;
 
-  const synthesisInstruction = codeGeneration
-    ? "Final Synthesizer: resolve the user's request using the draft and adversarial review. Emit exactly one complete, clean, self-contained code block containing the full application or file from scratch. Do not add prose or Markdown outside that code block; ensure closing tags/braces appear exactly once and no trailing characters remain after the closing fence."
-    : "Final Synthesizer: resolve the user's request using the draft and adversarial review. Correct errors, address important omissions, and return the final answer only.";
+  const synthesisInstruction = singleHtmlArtifact
+    ? "Final Synthesizer: resolve every issue found in the adversarial review. Preserve all provided real image URLs (<img>), elevate editorial typography, layout variety, and visual hierarchy, and return ONLY the complete, self-contained HTML5 document with inline CSS and JavaScript, zero Markdown fences or extra prose, closed tags/braces, and full interactive functionality."
+    : codeGeneration
+      ? "Final Synthesizer: resolve every bug, missing edge case, visual/layout weakness, or omission identified in the adversarial review. Provide complete, runnable, syntax-verified code with zero TODO stubs or ellipsis truncation, plus concise engineering notes when helpful."
+      : "Final Synthesizer: resolve the user's request using the draft and adversarial review. Correct errors, address important omissions, and return the final answer only.";
   const synthesisMessages = anchorReviewPass(appendDraftContext(appendPass(messages, "assistant", draft), draft, `Adversarial review notes:\n${critique}`), synthesisInstruction, prompt);
   try {
     const synthesized = await run(2, synthesisMessages);
@@ -364,30 +599,67 @@ async function generateByPasses(messages: ChatMessage[], set: ActiveMcpSet, opti
 }
 
 async function requestGeminiStream(messages: ChatMessage[], set: ActiveMcpSet, options: ProviderOptions, handlers: LexedStreamHandlers): Promise<LexedStreamResult> {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) throw new Error("Google provider is not configured.");
+  const keys = orderedGeminiKeys();
+  if (!keys.length) throw new Error("Google provider is not configured.");
   const model = geminiModel(options.alias);
   const contents = toGeminiContents(messages);
   const declarations = geminiFunctionDeclarations(set);
   const maxRounds = 8;
   let finishReason = "STOP";
 
+  const streamModels = orderGoogleCandidateModels([
+    model,
+    model === DEFAULT_FAST_GEMINI_MODEL ? DEFAULT_GEMINI_MODEL : DEFAULT_FAST_GEMINI_MODEL,
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-lite-latest",
+  ]);
+  let activeStreamModel = streamModels[0] || model;
+
   for (let round = 0; round <= maxRounds; round += 1) {
     finishReason = "STOP";
-    handlers.onStatus?.(round > 0 ? `Running MCP follow-up pass ${round + 1}...` : "Generating response...");
-    const requestBody: Record<string, unknown> = {
-      systemInstruction: { parts: [{ text: firstSystemMessage(messages) }] },
-      contents,
-      generationConfig: { maxOutputTokens: 65536 },
-    };
-    if (declarations.length) requestBody.tools = [{ functionDeclarations: declarations }];
-    const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`, {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
-      body: JSON.stringify(requestBody),
-      signal: AbortSignal.timeout(300000),
-    });
-    if (!response.ok) throw new Error(`Google stream failed (${response.status}).`);
+    handlers.onStatus?.(round > 0 ? "Contemplating…" : "Thinking…");
+    let response: Response | undefined;
+    const tryOrder = orderGoogleCandidateModels([activeStreamModel, ...streamModels]);
+    outerStream: for (const candidateModel of tryOrder) {
+      activeStreamModel = candidateModel;
+      const activeThinking = geminiThinkingConfig(candidateModel, options.thinking);
+      const generationConfig: Record<string, unknown> = {
+        maxOutputTokens: 65536,
+        ...(activeThinking ? { thinkingConfig: activeThinking } : {}),
+      };
+      const requestBody: Record<string, unknown> = {
+        systemInstruction: { parts: [{ text: firstSystemMessage(messages) }] },
+        contents,
+        generationConfig,
+      };
+      if (declarations.length) requestBody.tools = [{ functionDeclarations: declarations }];
+      for (const apiKey of keys) {
+        try {
+          response = await fetchGoogleAIStudio(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(candidateModel)}:streamGenerateContent?alt=sse`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
+            body: JSON.stringify(requestBody),
+            signal: AbortSignal.timeout(candidateModel === DEFAULT_FAST_GEMINI_MODEL ? 18000 : 90000),
+          });
+        } catch (err) {
+          if (err instanceof Error && err.name === "TimeoutError") {
+            continue;
+          }
+          throw err;
+        }
+        if (response.ok) break outerStream;
+        const errText = await response.text().catch(() => "");
+        if (isGoogleTransientStatus(response.status)) {
+          continue;
+        }
+        throw new Error(`Google stream failed (${response.status}).`);
+      }
+      markGoogleModelCooldown(candidateModel, 90_000);
+    }
+    if (!response || !response.ok) {
+      throw new GoogleTransientError((response?.status === 503 ? 503 : 429), "Google stream");
+    }
     if (!response.body) throw new Error("Google returned no streaming response body.");
 
     let buffer = "";
@@ -408,6 +680,7 @@ async function requestGeminiStream(messages: ChatMessage[], set: ActiveMcpSet, o
         candidateContent = { ...(candidateContent ?? {}), ...candidate.content, parts: [...(candidateContent?.parts ?? []), ...(Array.isArray(candidate.content.parts) ? candidate.content.parts : [])] };
       }
       for (const part of Array.isArray(candidate.content?.parts) ? candidate.content.parts : []) {
+        if (part?.thought === true) continue;
         if (typeof part?.text === "string" && part.text.length) {
           passText += part.text;
           handlers.onText(part.text);
@@ -453,48 +726,57 @@ async function requestGeminiStream(messages: ChatMessage[], set: ActiveMcpSet, o
 }
 
 export async function generateLexedText(options: ProviderOptions) {
-  const set = await connectEnabledMcpServers(options.ownerUserId);
-  const messages = injectMcpStatus(options.messages, set);
+  const set: ActiveMcpSet = options.enableMcp
+    ? await connectEnabledMcpServers(options.ownerUserId)
+    : { servers: [], bindings: new Map(), failures: [] };
+  const messages = options.enableMcp ? injectMcpStatus(options.messages, set) : options.messages;
   try {
     return await generateByPasses(messages, set, options);
   } finally {
-    await closeMcpConnections(set);
-  }
-}
-
-export async function generateLexedCodePass(options: ProviderOptions & { engine: LexedCodeEngine }) {
-  const set = await connectEnabledMcpServers(options.ownerUserId);
-  const messages = injectMcpStatus(options.messages, set);
-  const providerOptions: ProviderOptions = { ...options, messages };
-  try {
-    return options.engine === "ai_studio"
-      ? await requestGemini(messages, set, providerOptions)
-      : await requestWithFallback("groq", messages, set, providerOptions);
-  } finally {
-    await closeMcpConnections(set);
+    if (set.servers.length > 0) await closeMcpConnections(set);
   }
 }
 
 export async function streamLexedText(options: ProviderOptions, handlers: LexedStreamHandlers): Promise<LexedStreamResult> {
-  const set = await connectEnabledMcpServers(options.ownerUserId);
-  const messages = injectMcpStatus(options.messages, set);
+  const set: ActiveMcpSet = options.enableMcp
+    ? await connectEnabledMcpServers(options.ownerUserId)
+    : { servers: [], bindings: new Map(), failures: [] };
+  const messages = options.enableMcp ? injectMcpStatus(options.messages, set) : options.messages;
   try {
-    const plan = providerPassPlan(options.alias, options.thinking ?? "Low");
-    if ((options.thinking ?? "Low") === "Low" && plan.length === 1 && plan[0] === "google") {
+    const prompt = originalUserPrompt(messages);
+    const hasMedia = messagesHaveBinaryMedia(messages);
+    const googleOnly = (hasMedia || isCodingIntent(prompt, options.alias) || (options.maxTokens ?? 0) > 4000) && getGeminiKeyPool().length > 0;
+    const plan = providerPassPlan(options.alias, options.thinking ?? "Low", process.env, hasMedia);
+    if ((options.thinking ?? "Low") === "Low" && (googleOnly || (plan.length === 1 && plan[0] === "google"))) {
       try { return await requestGeminiStream(messages, set, options, handlers); }
       catch (error) {
+        if (error instanceof GoogleTransientError && getGroqKeyPool().length > 0) {
+          handlers.onStatus?.("Contemplating…");
+          try {
+            const text = await requestGroq(messages, set, options, "openai/gpt-oss-120b");
+            handlers.onText(text);
+            return { text, finishReason: "STOP", streamed: false };
+          } catch {
+            // Fall through to fast Google route / configured fallback below.
+          }
+        }
+        if (geminiModel(options.alias) !== DEFAULT_FAST_GEMINI_MODEL && getGeminiKeyPool().length > 0) {
+          const text = await requestGemini(messages, set, { ...options, alias: "Maer 3.6" });
+          handlers.onText(text);
+          return { text, finishReason: "STOP", streamed: false };
+        }
         if (!configuredProviders().includes("groq")) throw error;
-        const text = await requestWithFallback("groq", messages, set, options);
+        const text = await requestWithFallback("groq", messages, set, options, handlers.onStatus);
         handlers.onText(text);
         return { text, finishReason: "STOP", streamed: false };
       }
     }
-    handlers.onStatus?.("Running the selected reasoning passes...");
-    const text = await generateByPasses(messages, set, options);
+    handlers.onStatus?.("Contemplating…");
+    const text = await generateByPasses(messages, set, options, handlers.onStatus);
     handlers.onText(text);
     return { text, finishReason: "STOP", streamed: false };
   } finally {
-    await closeMcpConnections(set);
+    if (set.servers.length > 0) await closeMcpConnections(set);
   }
 }
 
@@ -517,7 +799,7 @@ function sanitizeOpenAIJsonSchema(value: unknown, depth = 0): Record<string, unk
 }
 
 export async function syncGroqModels() {
-  const apiKey = process.env.GROQ_API_KEY?.trim();
+  const apiKey = getGroqApiKey();
   if (!apiKey) throw new Error("Groq API key is not configured.");
   const response = await fetch("https://api.groq.com/openai/v1/models", { headers: { authorization: `Bearer ${apiKey}`, accept: "application/json" }, signal: AbortSignal.timeout(30000) });
   if (!response.ok) throw new Error(`Groq model sync failed (${response.status}).`);
@@ -527,7 +809,7 @@ export async function syncGroqModels() {
 }
 
 export async function testGroqChatCompletion() {
-  const apiKey = process.env.GROQ_API_KEY?.trim();
+  const apiKey = getGroqApiKey();
   if (!apiKey) throw new Error("Groq API key is not configured.");
   const model = groqModel();
   const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
@@ -543,26 +825,28 @@ export async function testGroqChatCompletion() {
 }
 
 export async function testGoogleLiveCall() {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  const apiKey = getGeminiKeyPool()[0];
   if (!apiKey) throw new Error("Google API key is not configured.");
   const model = geminiModel();
-  const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+  const response = await fetchGoogleAIStudio(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
     method: "POST",
     headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
     body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "Reply with exactly OK." }] }], generationConfig: { maxOutputTokens: 8 } }),
     signal: AbortSignal.timeout(30000),
   });
-  if (!response.ok) throw new Error(`Google live-call test failed (${response.status}).`);
+  if (!response.ok) throw new Error(`Lexed core live-call test failed (${response.status}).`);
   const payload = await response.json().catch(() => ({})) as any;
-  if (!Array.isArray(payload?.candidates?.[0]?.content?.parts)) throw new Error("Google returned no live completion.");
-  return { ok: true as const, provider: "Google", model };
+  if (!Array.isArray(payload?.candidates?.[0]?.content?.parts)) throw new Error("Lexed core returned no live completion.");
+  return { ok: true as const, provider: "Lexed Core", model };
 }
 
 export async function providerStatus() {
   return [
-    { name: "Gemini", category: "External provider", status: process.env.GEMINI_API_KEY?.trim() ? "active" : "not configured", aliases: "Nore 5.1 · Nore 5.2" },
-    { name: "Groq", category: "External provider", status: process.env.GROQ_API_KEY?.trim() ? "active" : "not configured", aliases: "Jaer 4.5 · Jaer 4.8" },
-    { name: "Composio", category: "Plugins and connections", status: process.env.COMPOSIO_API_KEY?.trim() ? "active" : "not configured", aliases: "Toolkits · connected accounts" },
-    { name: "Manus Managed LLM", category: "Text intelligence", status: "active", aliases: "Fallback" },
+    { name: "Lexed Core", category: "Primary engine", status: getGeminiKeyPool().length ? "active" : "not configured", aliases: "Nore 5.1 · Nore 5.2 · Soka 5.5" },
+    { name: "Lexed Fast", category: "High-speed engine", status: getGroqKeyPool().length ? "active" : "not configured", aliases: "Jaer 4.5 · Jaer 4.8 · Lexed Voice" },
+    { name: "Lexed Live Avatar", category: "Live Video & Voice Avatar", status: getTavusApiKey() ? "active" : "not configured", aliases: "Live Chat Avatar · Lexed Reel" },
+    { name: "Lexed Search", category: "Search & Agent Mode", status: getTavilyApiKey() ? "active" : "not configured", aliases: "Deep Research · Agent Mode" },
+    { name: "Lexed Connections", category: "Plugins and connections", status: process.env.COMPOSIO_API_KEY?.trim() ? "active" : "not configured", aliases: "Toolkits · connected accounts" },
   ];
 }
+

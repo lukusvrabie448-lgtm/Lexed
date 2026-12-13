@@ -1,32 +1,36 @@
-import { OAUTH_STATE_COOKIE, encodeOAuthState } from "@shared/const";
+import { toast } from "sonner";
+import {
+  describeFirebaseAuthError,
+  signInWithFirebaseProvider,
+  signInWithGooglePopup,
+  type OAuthProviderName,
+} from "@/lib/firebase";
 
 export { COOKIE_NAME, ONE_YEAR_MS } from "@shared/const";
 
-// Start the Manus OAuth login. Call this from an event handler or effect at the
-// moment you want to navigate, e.g. `onClick={() => startLogin()}`.
-//
-// It has SIDE EFFECTS — it mints a one-time nonce, writes the __Host- state
-// cookie, and navigates immediately — so the cookie nonce always matches the
-// `state` it sends. Do NOT call it during render (no `href={startLogin()}` /
-// `loginUrl={...}`): each call overwrites the cookie, so a stray render-phase
-// call would desync it from an in-flight login and the callback would reject it
-// with "invalid oauth state". It returns void by design, so there is no URL to
-// stash across renders.
-export const startLogin = () => {
-  const oauthPortalUrl = window.__MANUS_CONFIG__?.oauthPortalUrl;
-  const appId = window.__MANUS_CONFIG__?.projectId;
-  if (!oauthPortalUrl || !appId) throw new Error("Manus login is not configured");
-  const redirectUri = `${window.location.origin}/api/oauth/callback`;
+export const OPEN_LOGIN_EVENT = "lexed:open-login";
 
-  const nonce = crypto.randomUUID();
-  document.cookie = `${OAUTH_STATE_COOKIE}=${nonce}; Path=/; Max-Age=600; SameSite=None; Secure`;
-  const state = encodeOAuthState({ redirectUri, nonce });
-
-  const url = new URL(`${oauthPortalUrl}/app-auth`);
-  url.searchParams.set("appId", appId);
-  url.searchParams.set("redirectUri", redirectUri);
-  url.searchParams.set("state", state);
-  url.searchParams.set("responseType", "code");
-
-  window.location.href = url.toString();
+export const startLogin = (provider?: OAuthProviderName) => {
+  if (!provider && typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(OPEN_LOGIN_EVENT));
+    return;
+  }
+  if (provider === "google") {
+    void signInWithGooglePopup().catch(error => {
+      const code = String((error as { code?: string } | null)?.code || "");
+      if (code === "auth/popup-closed-by-user" || code === "auth/cancelled-popup-request") {
+        return;
+      }
+      const detail = describeFirebaseAuthError(error, "google");
+      toast.error(detail.message);
+    });
+    return;
+  }
+  const chosen = provider ?? "email";
+  void signInWithFirebaseProvider(chosen).catch(error => {
+    const detail = describeFirebaseAuthError(error, chosen);
+    toast.error(detail.message);
+    console.warn(`[Auth] ${chosen} sign-in notice:`, detail.code);
+  });
 };
+

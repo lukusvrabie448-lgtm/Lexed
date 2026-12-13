@@ -44,3 +44,4 @@ export function DashboardLayoutSkeleton() {
     </div>
   );
 }
+

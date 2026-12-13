@@ -26,3 +26,4 @@ export function decryptVaultValue(value: string | null | undefined) {
   decipher.setAuthTag(Buffer.from(tagText, "base64url"));
   return Buffer.concat([decipher.update(Buffer.from(encryptedText, "base64url")), decipher.final()]).toString("utf8");
 }
+

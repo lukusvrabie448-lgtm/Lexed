@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { configuredProviders, generateLexedText, groqModel, providerPassPlan, syncGroqModels, testGoogleLiveCall, testGroqChatCompletion } from "./providers";
+import { configuredProviders, generateLexedText, geminiAgentModel, geminiModel, groqModel, providerPassPlan, streamLexedText, syncGroqModels, testGoogleLiveCall, testGroqChatCompletion } from "./providers";
 import { invokeLLM } from "./_core/llm";
 import { searchWeb, targetedSearchFromCritique } from "./research";
 
@@ -22,6 +22,16 @@ describe("server provider routing", () => {
   it("defaults Groq aliases to active GPT-OSS model IDs", () => {
     expect(groqModel("Jaer 4.5", {} as NodeJS.ProcessEnv)).toBe("openai/gpt-oss-20b");
     expect(groqModel("Jaer 4.8", {} as NodeJS.ProcessEnv)).toBe("openai/gpt-oss-120b");
+  });
+
+  it("uses valid free-tier Gemini defaults and honors dedicated Agent Mode model overrides", () => {
+    const empty = {} as NodeJS.ProcessEnv;
+    expect(geminiModel(undefined, empty)).toBe("gemini-3.1-flash-lite");
+    expect(geminiModel("Nore 5.2", empty)).toBe("gemini-4-hydrogen");
+    expect(geminiModel("Nore 5.2", { GEMINI_MODEL_PRO: "gemini-configured-pro" } as NodeJS.ProcessEnv)).toBe("gemini-configured-pro");
+    expect(geminiAgentModel(empty)).toBe("gemini-3.1-flash-lite");
+    expect(geminiAgentModel({ GEMINI_MODEL_FAST: "gemini-configured-fast" } as NodeJS.ProcessEnv)).toBe("gemini-configured-fast");
+    expect(geminiAgentModel({ GEMINI_AGENT_MODEL: "gemini-configured-agent" } as NodeJS.ProcessEnv)).toBe("gemini-configured-agent");
   });
 
   it("uses the selected primary for Low and alternates providers for deeper modes", () => {
@@ -66,6 +76,39 @@ describe("server provider routing", () => {
     expect(String(fetchMock.mock.calls[1][0])).toContain("generativelanguage.googleapis.com/v1beta/models/");
   });
 
+  it("retries transient Google failures, then fails over Google-only generation to Groq 120B with a status badge", async () => {
+    vi.stubEnv("GEMINI_API_KEY", "google-secret-unit-value");
+    vi.stubEnv("GROQ_API_KEY", "groq-secret-unit-value");
+    const fetchMock = vi.fn(async (input: unknown, _init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("generativelanguage.googleapis.com")) return new Response("temporarily unavailable", { status: 503 });
+      if (url.includes("api.groq.com/openai/v1/chat/completions")) {
+        return new Response(JSON.stringify({ choices: [{ message: { content: "Recovered through Groq." } }] }), { status: 200 });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const onStatus = vi.fn();
+    const onText = vi.fn();
+
+    const result = await streamLexedText({
+      ownerUserId: 1,
+      alias: "Nore 5.2",
+      thinking: "Low",
+      maxTokens: 65536,
+      messages: [{ role: "user", content: "Build a complete application." }],
+    }, { onStatus, onText });
+
+    const googleRequests = fetchMock.mock.calls.filter(([url]) => String(url).includes("generativelanguage.googleapis.com"));
+    const groqRequest = fetchMock.mock.calls.find(([url]) => String(url).includes("api.groq.com/openai/v1/chat/completions"));
+    expect(googleRequests).toHaveLength(3);
+    expect(groqRequest).toBeDefined();
+    expect(JSON.parse(String(groqRequest?.[1]?.body))).toMatchObject({ model: "openai/gpt-oss-120b" });
+    expect(onStatus).toHaveBeenCalledWith("Switched to Groq failover");
+    expect(onText).toHaveBeenCalledWith("Recovered through Groq.");
+    expect(result.text).toBe("Recovered through Groq.");
+  }, 10000);
+
   it("caps Groq output and bounds the prompt to the system message plus six recent messages", async () => {
     vi.stubEnv("GROQ_API_KEY", "groq-secret-unit-value");
     vi.stubEnv("GEMINI_API_KEY", "");
@@ -76,7 +119,7 @@ describe("server provider routing", () => {
       ...Array.from({ length: 10 }, (_, index) => ({ role: "user" as const, content: `conversation ${index} ${"x".repeat(1800)}` })),
     ];
 
-    await generateLexedText({ ownerUserId: 1, alias: "Jaer 4.5", thinking: "Low", maxTokens: 3000, messages });
+    await generateLexedText({ ownerUserId: 1, alias: "Jaer 4.5", thinking: "Low", maxTokens: 4000, messages });
 
     const body = JSON.parse(String(fetchMock.mock.calls[0][1].body));
     expect(body.max_tokens).toBe(2500);
@@ -256,6 +299,32 @@ describe("server provider routing", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(fetchMock.mock.calls.every(([url]) => String(url).includes("generativelanguage.googleapis.com/v1beta/models/"))).toBe(true);
   });
+
+  it("retries Google 503s then falls back to Groq for a full-code streaming request", async () => {
+    vi.stubEnv("GROQ_API_KEY", "groq-secret-unit-value");
+    vi.stubEnv("GEMINI_API_KEY", "google-secret-unit-value");
+    const fetchMock = vi.fn(async (input: unknown, _init?: RequestInit) => String(input).includes("generativelanguage.googleapis.com")
+      ? new Response("{}", { status: 503 })
+      : new Response(JSON.stringify({ choices: [{ message: { content: "Groq recovered the code response." } }] }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const onStatus = vi.fn();
+    const onText = vi.fn();
+
+    const result = await streamLexedText({
+      ownerUserId: 1,
+      alias: "Jaer 4.8",
+      thinking: "Low",
+      messages: [{ role: "user", content: "Build a complete browser game from scratch." }],
+    }, { onStatus, onText });
+
+    const googleRequests = fetchMock.mock.calls.filter(([url]) => String(url).includes("generativelanguage.googleapis.com"));
+    const groqRequest = fetchMock.mock.calls.find(([url]) => String(url).includes("api.groq.com/openai/v1/chat/completions"));
+    expect(googleRequests).toHaveLength(3);
+    expect(JSON.parse(String(groqRequest?.[1]?.body))).toMatchObject({ model: "openai/gpt-oss-120b" });
+    expect(onStatus).toHaveBeenCalledWith("Switched to Groq failover");
+    expect(onText).toHaveBeenCalledWith("Groq recovered the code response.");
+    expect(result.text).toBe("Groq recovered the code response.");
+  }, 10000);
 });
 
 describe("Deep Research search controls", () => {
@@ -278,3 +347,4 @@ describe("Deep Research search controls", () => {
     expect(JSON.stringify(results)).not.toContain("tavily-secret-unit-value");
   });
 });
+

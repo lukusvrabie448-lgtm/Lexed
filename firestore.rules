@@ -1,0 +1,364 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        request.auth.token.email == 'lukusvrabie356@gmail.com'
+      );
+    }
+
+    function isAllowedModel(model) {
+      return model in ['Jaer 4.5', 'Jaer 4.8', 'Maer 3.6', 'Maer 4.3', 'Nore 5.1', 'Nore 5.2', 'Soka 5.5', 'gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'openai/gpt-oss-120b'];
+    }
+
+    function isAllowedTier(tier) {
+      return tier in ['Low', 'Medium', 'High', 'Max', 'Extreme'];
+    }
+
+    function isAllowedMode(mode) {
+      return mode in ['chat', 'agent', 'code', 'research', 'image', 'video'];
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'defaultModel', 'defaultThinkingTier', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'photoUrl', 'defaultModel', 'defaultThinkingTier', 'byokEnabled', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 100
+        && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500))
+        && (!('byokEnabled' in data) || data.byokEnabled is bool)
+        && isAllowedModel(data.defaultModel)
+        && isAllowedTier(data.defaultThinkingTier)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data) {
+      return data.keys().hasAll(['uid', 'email', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'role', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 254
+        && data.role in ['member', 'admin']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceThread(data) {
+      return data.keys().hasAll([
+        'ownerId', 'title', 'model', 'thinkingTier', 'mode',
+        'status', 'messageCount', 'lastMessagePreview', 'createdAt', 'updatedAt'
+      ])
+        && data.keys().hasOnly([
+          'ownerId', 'title', 'model', 'thinkingTier', 'mode',
+          'status', 'messageCount', 'lastMessagePreview', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 140
+        && isAllowedModel(data.model)
+        && isAllowedTier(data.thinkingTier)
+        && isAllowedMode(data.mode)
+        && data.status in ['active', 'archived']
+        && data.messageCount is int
+        && data.messageCount >= 0
+        && data.messageCount <= 10000
+        && data.lastMessagePreview is string
+        && data.lastMessagePreview.size() <= 240
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidThreadMessage(data, expectedThreadId) {
+      return data.keys().hasAll(['ownerId', 'threadId', 'role', 'content', 'model', 'thinkingTier', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'threadId', 'role', 'content', 'model', 'thinkingTier', 'createdAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.threadId)
+        && data.threadId == expectedThreadId
+        && data.role in ['user', 'assistant']
+        && data.content is string
+        && data.content.size() >= 1
+        && data.content.size() <= 16000
+        && isAllowedModel(data.model)
+        && isAllowedTier(data.thinkingTier)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidCreditAccount(data) {
+      return data.keys().hasAll(['uid', 'balance', 'dailyAllowance', 'byokEnabled', 'lastResetAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'balance', 'dailyAllowance', 'byokEnabled', 'lastResetAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.balance is int
+        && data.balance >= 0
+        && data.balance <= 500
+        && data.dailyAllowance == 500
+        && data.byokEnabled is bool
+        && data.lastResetAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCreditLedgerEntry(data) {
+      return data.keys().hasAll(['ownerId', 'tool', 'model', 'delta', 'balanceAfter', 'status', 'note', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'tool', 'model', 'delta', 'balanceAfter', 'status', 'note', 'createdAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.tool is string
+        && data.tool.size() >= 1
+        && data.tool.size() <= 64
+        && data.model is string
+        && data.model.size() >= 1
+        && data.model.size() <= 64
+        && data.delta is int
+        && data.delta >= -500
+        && data.delta <= 500
+        && data.balanceAfter is int
+        && data.balanceAfter >= 0
+        && data.balanceAfter <= 500
+        && data.status in ['reserved', 'settled', 'refunded', 'byok', 'reset']
+        && data.note is string
+        && data.note.size() <= 200
+        && data.createdAt is timestamp;
+    }
+
+    // --- Admin Registry (Read-only for self, locked against client writes) ---
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && isOwner(adminId);
+      allow list, create, update, delete: if false;
+    }
+
+    // --- User Profiles (Non-PII) ---
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if false;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'photoUrl', 'defaultModel', 'defaultThinkingTier', 'byokEnabled', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+
+      // --- Isolated PII Subcollection ---
+      match /private/{docId} {
+        allow get: if isValidId(userId) && docId == 'info' && (isOwner(userId) || isAdmin());
+        allow list: if false;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && docId == 'info'
+          && isValidUserPrivateInfo(incoming())
+          && incoming().uid == userId
+          && incoming().role == 'member'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && docId == 'info'
+          && isValidUserPrivateInfo(incoming())
+          && incoming().uid == existing().uid
+          && incoming().role == existing().role
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']);
+
+        allow delete: if false;
+      }
+
+      // --- Credits Wallet (/users/{userId}/credits/account) ---
+      match /credits/{docId} {
+        allow get: if isValidId(userId) && docId == 'account' && (isOwner(userId) || isAdmin());
+        allow list: if false;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && docId == 'account'
+          && isValidCreditAccount(incoming())
+          && incoming().uid == userId
+          && incoming().balance == 500
+          && incoming().lastResetAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && docId == 'account'
+          && isValidCreditAccount(incoming())
+          && incoming().uid == existing().uid
+          && incoming().dailyAllowance == existing().dailyAllowance
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['byokEnabled', 'updatedAt']) ||
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'updatedAt'])
+              && incoming().balance >= 0
+              && incoming().balance <= 500
+            ) ||
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'lastResetAt', 'updatedAt'])
+              && incoming().balance == 500
+              && incoming().lastResetAt == request.time
+            )
+          );
+
+        allow delete: if false;
+      }
+
+      // --- Credit Usage & Refund Ledger ---
+      match /creditLedger/{entryId} {
+        allow get: if isValidId(userId) && isValidId(entryId) && (isOwner(userId) || isAdmin());
+        allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(entryId)
+          && isValidCreditLedgerEntry(incoming())
+          && incoming().ownerId == userId
+          && incoming().createdAt == request.time
+          && getAfter(/databases/$(database)/documents/users/$(userId)/credits/account).data.updatedAt == request.time;
+
+        allow update, delete: if false;
+      }
+
+      // --- Workspace Threads ---
+      match /threads/{threadId} {
+        allow get: if isValidId(userId) && isValidId(threadId) && (isOwner(userId) || isAdmin());
+        allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(threadId)
+          && isValidWorkspaceThread(incoming())
+          && incoming().ownerId == userId
+          && incoming().status == 'active'
+          && incoming().messageCount == 0
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(threadId)
+          && isValidWorkspaceThread(incoming())
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin() ||
+            (
+              isOwner(userId)
+              && existing().status == 'active'
+              && (
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'title', 'model', 'thinkingTier', 'mode', 'updatedAt'
+                ]) ||
+                (
+                  incoming().messageCount >= existing().messageCount
+                  && incoming().messageCount <= existing().messageCount + 2
+                  && incoming().diff(existing()).affectedKeys().hasOnly([
+                    'messageCount', 'lastMessagePreview', 'model', 'thinkingTier', 'updatedAt'
+                  ])
+                ) ||
+                (
+                  incoming().status == 'archived'
+                  && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+                )
+              )
+            )
+          );
+
+        allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(threadId);
+
+        // --- Thread Messages (Master Gate + Atomicity Guarantee) ---
+        match /messages/{messageId} {
+          allow get: if isValidId(userId)
+            && isValidId(threadId)
+            && isValidId(messageId)
+            && (isAdmin() || (
+              isOwner(userId)
+              && get(/databases/$(database)/documents/users/$(userId)/threads/$(threadId)).data.ownerId == request.auth.uid
+            ));
+
+          allow list: if isSignedIn()
+            && resource.data.ownerId == request.auth.uid
+            && resource.data.threadId == threadId;
+
+          allow create: if isVerifiedOwner(userId)
+            && isValidId(userId)
+            && isValidId(threadId)
+            && isValidId(messageId)
+            && isValidThreadMessage(incoming(), threadId)
+            && incoming().ownerId == userId
+            && incoming().createdAt == request.time
+            && exists(/databases/$(database)/documents/users/$(userId)/threads/$(threadId))
+            && get(/databases/$(database)/documents/users/$(userId)/threads/$(threadId)).data.ownerId == request.auth.uid
+            && get(/databases/$(database)/documents/users/$(userId)/threads/$(threadId)).data.status == 'active'
+            && getAfter(/databases/$(database)/documents/users/$(userId)/threads/$(threadId)).data.updatedAt == request.time;
+
+          allow update: if false;
+
+          allow delete: if isVerifiedOwner(userId)
+            && isValidId(userId)
+            && isValidId(threadId)
+            && isValidId(messageId)
+            && exists(/databases/$(database)/documents/users/$(userId)/threads/$(threadId))
+            && get(/databases/$(database)/documents/users/$(userId)/threads/$(threadId)).data.ownerId == request.auth.uid;
+        }
+      }
+    }
+  }
+}

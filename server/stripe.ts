@@ -11,21 +11,33 @@ import type { User } from "../drizzle/schema";
 import { isOwnerEmail } from "./_core/owner";
 import { sdk } from "./_core/sdk";
 import {
+  creditPurchasedTokens,
   findUserIdByStripeCustomer,
+  getUsageAndWalletSnapshot,
   getUserPlanStatus,
+  listUserPaymentMethods,
+  setUserStripeCustomerId,
   setUserStripeSubscription,
+  upsertUserPaymentMethod,
 } from "./db";
+import {
+  calculateTokenPackPriceCents,
+  clampTokenPackAmount,
+} from "../shared/tokenEconomy";
+import { normalizeCardBrand, type PaymentMethodSource } from "../shared/paymentMethods";
+import { getStripeSecretKey, isStripeKeyIdPlaceholder } from "./runtime-keys";
 
 let cachedStripe: Stripe | null = null;
 let cachedStripeKey: string | null = null;
 
 export function isStripeConfigured(): boolean {
-  return Boolean(process.env.STRIPE_SECRET_KEY?.trim());
+  const key = getStripeSecretKey();
+  return Boolean(key && !isStripeKeyIdPlaceholder(key));
 }
 
 function getStripeClient(): Stripe | null {
-  const secretKey = process.env.STRIPE_SECRET_KEY?.trim() || "";
-  if (!secretKey) return null;
+  const secretKey = getStripeSecretKey();
+  if (!secretKey || isStripeKeyIdPlaceholder(secretKey)) return null;
   if (cachedStripe && cachedStripeKey === secretKey) {
     return cachedStripe;
   }
@@ -92,6 +104,103 @@ function resolveVerifiedPaidTier(params: {
     return "ultra";
   }
   return "pro";
+}
+
+async function ensureStripeCustomerForUser(
+  stripe: Stripe,
+  user: User,
+  existingCustomerId?: string | null
+): Promise<string> {
+  if (existingCustomerId) return existingCustomerId;
+  const customer = await stripe.customers.create({
+    ...(user.email ? { email: user.email } : {}),
+    ...(user.name ? { name: user.name } : {}),
+    metadata: {
+      userId: String(user.id),
+      openId: user.openId,
+    },
+  });
+  await setUserStripeCustomerId(user.id, customer.id);
+  return customer.id;
+}
+
+async function persistStripePaymentMethodForUser(params: {
+  stripe: Stripe;
+  userId: number;
+  fallbackName?: string | null;
+  paymentMethod?: string | Stripe.PaymentMethod | null;
+  customerId?: string | null;
+  source: PaymentMethodSource;
+  setAsMain?: boolean;
+}) {
+  let resolvedPm: Stripe.PaymentMethod | null = null;
+  if (params.paymentMethod && typeof params.paymentMethod !== "string") {
+    resolvedPm = params.paymentMethod;
+  } else if (typeof params.paymentMethod === "string") {
+    resolvedPm = await params.stripe.paymentMethods
+      .retrieve(params.paymentMethod)
+      .catch(() => null);
+  }
+
+  if (!resolvedPm && params.customerId) {
+    const listed = await params.stripe.paymentMethods
+      .list({ customer: params.customerId, type: "card", limit: 3 })
+      .catch(() => null);
+    resolvedPm = listed?.data?.[0] ?? null;
+  }
+
+  if (!resolvedPm || resolvedPm.type !== "card" || !resolvedPm.card) {
+    return null;
+  }
+
+  if (params.customerId && params.setAsMain !== false) {
+    await params.stripe.customers
+      .update(params.customerId, {
+        invoice_settings: { default_payment_method: resolvedPm.id },
+      })
+      .catch(() => undefined);
+  }
+
+  return upsertUserPaymentMethod(params.userId, {
+    id: resolvedPm.id,
+    brand: normalizeCardBrand(resolvedPm.card.brand),
+    last4: resolvedPm.card.last4,
+    expMonth: resolvedPm.card.exp_month,
+    expYear: resolvedPm.card.exp_year,
+    holderName:
+      resolvedPm.billing_details?.name?.trim() ||
+      params.fallbackName?.trim() ||
+      "Cardholder",
+    stripePaymentMethodId: resolvedPm.id,
+    source: params.source,
+    status: "active",
+    setAsMain: params.setAsMain !== false,
+  });
+}
+
+export async function syncStripeDefaultPaymentMethodOnCustomer(
+  userId: number,
+  stripePaymentMethodId: string
+): Promise<void> {
+  if (!stripePaymentMethodId || !/^pm_[a-zA-Z0-9_]+$/.test(stripePaymentMethodId)) return;
+  const stripe = getStripeClient();
+  if (!stripe) return;
+  const plan = await getUserPlanStatus(userId, false);
+  if (!plan.stripeCustomerId) return;
+  await stripe.customers
+    .update(plan.stripeCustomerId, {
+      invoice_settings: { default_payment_method: stripePaymentMethodId },
+    })
+    .catch(() => undefined);
+}
+
+export async function detachStripePaymentMethod(
+  stripePaymentMethodId: string
+): Promise<void> {
+  if (!stripePaymentMethodId || !/^pm_[a-zA-Z0-9_]+$/.test(stripePaymentMethodId)) return;
+  const stripe = getStripeClient();
+  if (!stripe) return;
+  await stripe.paymentMethods.detach(stripePaymentMethodId).catch(() => undefined);
 }
 
 async function createSubscriptionCheckoutSession(params: {
@@ -184,10 +293,12 @@ export async function handleCreateCheckoutSession(req: Request, res: Response) {
     });
   }
   if (!isStripeConfigured()) {
+    const raw = getStripeSecretKey();
     return res.status(503).json({
       code: "STRIPE_NOT_CONFIGURED",
-      message:
-        "Lexed billing checkout is not configured yet. Add billing credentials in environment secrets to enable checkout.",
+      message: isStripeKeyIdPlaceholder(raw)
+        ? "Stripe Key ID (mk_...) was provided, which cannot process payments. Configure your Stripe Secret Key (sk_live_... or rk_live_...) in Environment Secrets or Owner Vault."
+        : "Lexed billing checkout is not configured yet. Add billing credentials in environment secrets to enable checkout.",
     });
   }
   const tier = normalizeRequestedTier(req.body?.tier);
@@ -224,7 +335,12 @@ export async function handleVerifyCheckoutSession(req: Request, res: Response) {
 
   try {
     const session = await stripe.checkout.sessions.retrieve(sessionId, {
-      expand: ["subscription", "line_items.data.price"],
+      expand: [
+        "subscription",
+        "subscription.default_payment_method",
+        "payment_intent.payment_method",
+        "line_items.data.price",
+      ],
     });
     const sessionUserId =
       Number(session.metadata?.userId || session.client_reference_id || 0) || null;
@@ -279,16 +395,344 @@ export async function handleVerifyCheckoutSession(req: Request, res: Response) {
       currentPeriodEnd: extractCurrentPeriodEnd(sub),
     });
 
+    const expandedPiPm =
+      session.payment_intent &&
+      typeof session.payment_intent !== "string"
+        ? session.payment_intent.payment_method
+        : null;
+    const savedPaymentMethod = await persistStripePaymentMethodForUser({
+      stripe,
+      userId: user.id,
+      fallbackName: user.name,
+      paymentMethod: sub?.default_payment_method ?? expandedPiPm ?? null,
+      customerId,
+      source: "stripe_subscription",
+      setAsMain: true,
+    });
+
     return res.json({
       activated: true,
       planTier: plan.planTier,
       status: plan.subscriptionStatus,
+      ...(savedPaymentMethod ? { savedPaymentMethod } : {}),
     });
   } catch (error) {
     return res.status(502).json({
       message: error instanceof Error ? error.message : "Could not verify Lexed checkout session.",
     });
   }
+}
+
+export async function handleCreateTokenPackCheckout(req: Request, res: Response) {
+  const user = await sdk.authenticateRequest(req).catch(() => null);
+  if (!user) {
+    return res.status(401).json({
+      code: "SIGN_IN_REQUIRED",
+      message: "Sign in with your Lexed account before purchasing tokens.",
+    });
+  }
+  const stripe = getStripeClient();
+  if (!stripe) {
+    return res.status(503).json({
+      code: "STRIPE_NOT_CONFIGURED",
+      message: "Lexed billing checkout is not configured on this server yet.",
+    });
+  }
+
+  const tokens = clampTokenPackAmount(req.body?.tokens);
+  const priceCents = calculateTokenPackPriceCents(tokens);
+  const origin = resolveRequestOrigin(req);
+  const plan = await getUserPlanStatus(user.id, isOwnerEmail(user.email));
+
+  try {
+    const customerId = await ensureStripeCustomerForUser(
+      stripe,
+      user,
+      plan.stripeCustomerId
+    );
+    const session = await stripe.checkout.sessions.create({
+      mode: "payment",
+      customer: customerId,
+      client_reference_id: String(user.id),
+      line_items: [
+        {
+          price_data: {
+            currency: "usd",
+            product_data: {
+              name: `Lexed ${tokens.toLocaleString()} Token Pack`,
+              description: `Persistent wallet top-up of ${tokens.toLocaleString()} weighted tokens that never expire at midnight.`,
+            },
+            unit_amount: priceCents,
+          },
+          quantity: 1,
+        },
+      ],
+      metadata: {
+        kind: "token_pack",
+        userId: String(user.id),
+        openId: user.openId,
+        tokens: String(tokens),
+        priceCents: String(priceCents),
+      },
+      success_url: `${origin}/?billing=tokens_success&session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${origin}/?billing=tokens_canceled`,
+    });
+
+    if (!session.url) {
+      throw new Error("Stripe Checkout did not return a redirect URL.");
+    }
+    return res.json({
+      url: session.url,
+      sessionId: session.id,
+      tokens,
+      priceCents,
+    });
+  } catch (error) {
+    return res.status(502).json({
+      message: error instanceof Error ? error.message : "Could not start token pack checkout.",
+    });
+  }
+}
+
+export async function handleVerifyTokenPackCheckout(req: Request, res: Response) {
+  const user = await sdk.authenticateRequest(req).catch(() => null);
+  if (!user) {
+    return res.status(401).json({
+      code: "SIGN_IN_REQUIRED",
+      message: "Sign in to verify your token purchase.",
+    });
+  }
+  const stripe = getStripeClient();
+  if (!stripe) {
+    return res.status(503).json({
+      code: "STRIPE_NOT_CONFIGURED",
+      message: "Lexed billing is not configured on this server.",
+    });
+  }
+  const sessionId = typeof req.body?.sessionId === "string" ? req.body.sessionId.trim() : "";
+  if (!sessionId || !/^cs_[a-zA-Z0-9_]+$/.test(sessionId)) {
+    return res.status(400).json({ message: "A valid checkout sessionId is required." });
+  }
+
+  try {
+    const session = await stripe.checkout.sessions.retrieve(sessionId, {
+      expand: ["payment_intent.payment_method"],
+    });
+    const sessionUserId =
+      Number(session.metadata?.userId || session.client_reference_id || 0) || null;
+    if (sessionUserId !== user.id) {
+      return res.status(403).json({
+        message: "This token checkout session does not belong to the signed-in account.",
+      });
+    }
+    if (session.metadata?.kind !== "token_pack") {
+      return res.status(400).json({ message: "Checkout session is not a token pack." });
+    }
+    if (session.payment_status !== "paid" && session.status !== "complete") {
+      return res.status(409).json({
+        credited: false,
+        message: "Token checkout payment is not completed yet.",
+      });
+    }
+
+    const tokens = clampTokenPackAmount(Number(session.metadata?.tokens));
+    const usage = await creditPurchasedTokens(user.id, tokens, session.id);
+
+    const expandedPiPm =
+      session.payment_intent &&
+      typeof session.payment_intent !== "string"
+        ? session.payment_intent.payment_method
+        : null;
+    const customerId =
+      typeof session.customer === "string"
+        ? session.customer
+        : session.customer?.id ?? null;
+    if (expandedPiPm) {
+      await persistStripePaymentMethodForUser({
+        stripe,
+        userId: user.id,
+        fallbackName: user.name,
+        paymentMethod: expandedPiPm,
+        customerId,
+        source: "stripe_setup",
+        setAsMain: false,
+      }).catch(() => undefined);
+    }
+
+    return res.json({
+      credited: true,
+      tokens,
+      usage,
+    });
+  } catch (error) {
+    return res.status(502).json({
+      message: error instanceof Error ? error.message : "Could not verify token pack checkout.",
+    });
+  }
+}
+
+export async function handleCreateSetupSession(req: Request, res: Response) {
+  const user = await sdk.authenticateRequest(req).catch(() => null);
+  if (!user) {
+    return res.status(401).json({
+      code: "SIGN_IN_REQUIRED",
+      message: "Sign in with your Lexed account before adding a payment method.",
+    });
+  }
+  const stripe = getStripeClient();
+  if (!stripe) {
+    return res.status(503).json({
+      code: "STRIPE_NOT_CONFIGURED",
+      message: "Stripe setup is not configured on this server.",
+    });
+  }
+  try {
+    const origin = resolveRequestOrigin(req);
+    const plan = await getUserPlanStatus(user.id, isOwnerEmail(user.email));
+    const customerId = await ensureStripeCustomerForUser(
+      stripe,
+      user,
+      plan.stripeCustomerId
+    );
+    const session = await stripe.checkout.sessions.create({
+      mode: "setup",
+      currency: "usd",
+      allowed_payment_method_types: ["card"],
+      customer: customerId,
+      client_reference_id: String(user.id),
+      metadata: {
+        userId: String(user.id),
+        purpose: "save_payment_method",
+      },
+      setup_intent_data: {
+        metadata: {
+          userId: String(user.id),
+        },
+      },
+      success_url: `${origin}/?billing=setup_success&session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${origin}/?billing=setup_canceled`,
+    });
+    if (!session.url) {
+      throw new Error("Stripe setup session did not return a redirect URL.");
+    }
+    return res.json({
+      url: session.url,
+      sessionId: session.id,
+    });
+  } catch (error) {
+    return res.status(502).json({
+      message: error instanceof Error ? error.message : "Could not start card setup.",
+    });
+  }
+}
+
+export async function handleVerifySetupSession(req: Request, res: Response) {
+  const user = await sdk.authenticateRequest(req).catch(() => null);
+  if (!user) {
+    return res.status(401).json({
+      code: "SIGN_IN_REQUIRED",
+      message: "Sign in to verify your saved payment method.",
+    });
+  }
+  const stripe = getStripeClient();
+  if (!stripe) {
+    return res.status(503).json({
+      code: "STRIPE_NOT_CONFIGURED",
+      message: "Stripe billing is not configured on this server.",
+    });
+  }
+  const sessionId = typeof req.body?.sessionId === "string" ? req.body.sessionId.trim() : "";
+  if (!sessionId || !/^cs_[a-zA-Z0-9_]+$/.test(sessionId)) {
+    return res.status(400).json({ message: "A valid setup sessionId is required." });
+  }
+  try {
+    const session = await stripe.checkout.sessions.retrieve(sessionId, {
+      expand: ["setup_intent.payment_method"],
+    });
+    const sessionUserId =
+      Number(session.metadata?.userId || session.client_reference_id || 0) || null;
+    if (sessionUserId !== user.id) {
+      return res.status(403).json({
+        message: "This card setup session does not belong to the signed-in account.",
+      });
+    }
+    const customerId =
+      typeof session.customer === "string"
+        ? session.customer
+        : session.customer?.id ?? null;
+    if (customerId) {
+      await setUserStripeCustomerId(user.id, customerId);
+    }
+    const setupIntent =
+      session.setup_intent && typeof session.setup_intent !== "string"
+        ? session.setup_intent
+        : null;
+    const savedPaymentMethod = await persistStripePaymentMethodForUser({
+      stripe,
+      userId: user.id,
+      fallbackName: user.name,
+      paymentMethod: setupIntent?.payment_method ?? null,
+      customerId,
+      source: "stripe_setup",
+      setAsMain: true,
+    });
+    if (!savedPaymentMethod) {
+      return res.status(409).json({
+        saved: false,
+        message: "No payment card was returned by Stripe setup.",
+      });
+    }
+    return res.json({
+      saved: true,
+      paymentMethod: savedPaymentMethod,
+    });
+  } catch (error) {
+    return res.status(502).json({
+      message: error instanceof Error ? error.message : "Could not save card from setup session.",
+    });
+  }
+}
+
+export async function handleListStripePaymentMethods(req: Request, res: Response) {
+  const user = await sdk.authenticateRequest(req).catch(() => null);
+  if (!user) {
+    return res.status(401).json({ message: "Sign in to view saved payment methods." });
+  }
+  const stripe = getStripeClient();
+  const plan = await getUserPlanStatus(user.id, isOwnerEmail(user.email));
+  if (stripe && plan.stripeCustomerId) {
+    try {
+      const [customer, methods] = await Promise.all([
+        stripe.customers.retrieve(plan.stripeCustomerId),
+        stripe.paymentMethods.list({
+          customer: plan.stripeCustomerId,
+          type: "card",
+          limit: 12,
+        }),
+      ]);
+      const defaultPmId =
+        !customer.deleted && customer.invoice_settings?.default_payment_method
+          ? typeof customer.invoice_settings.default_payment_method === "string"
+            ? customer.invoice_settings.default_payment_method
+            : customer.invoice_settings.default_payment_method.id
+          : null;
+      for (const pm of methods.data) {
+        await persistStripePaymentMethodForUser({
+          stripe,
+          userId: user.id,
+          fallbackName: user.name,
+          paymentMethod: pm,
+          customerId: plan.stripeCustomerId,
+          source: "stripe_setup",
+          setAsMain: defaultPmId ? pm.id === defaultPmId : false,
+        });
+      }
+    } catch {
+      // Keep locally hydrated / Firestore-synced cards on transient Stripe errors
+    }
+  }
+  const items = await listUserPaymentMethods(user.id);
+  return res.json({ paymentMethods: items });
 }
 
 export async function handleCreateBillingPortalSession(req: Request, res: Response) {
@@ -373,12 +817,15 @@ export async function handleStripeWebhook(req: Request, res: Response) {
         Number(session.metadata?.userId || session.client_reference_id || 0) ||
         (customerId ? findUserIdByStripeCustomer(customerId) : null);
 
-      const tier = resolveVerifiedPaidTier({
-        metadataTier: session.metadata?.tier,
-        unitAmount: session.amount_total ?? null,
-      });
-
-      if (userId && (session.payment_status === "paid" || session.mode === "subscription")) {
+      if (userId && session.metadata?.kind === "token_pack" && session.payment_status === "paid") {
+        const tokens = clampTokenPackAmount(Number(session.metadata?.tokens));
+        await creditPurchasedTokens(userId, tokens, session.id);
+        await getUsageAndWalletSnapshot(userId, isOwnerEmail(session.customer_details?.email)).catch(() => undefined);
+      } else if (userId && (session.payment_status === "paid" || session.mode === "subscription")) {
+        const tier = resolveVerifiedPaidTier({
+          metadataTier: session.metadata?.tier,
+          unitAmount: session.amount_total ?? null,
+        });
         await setUserStripeSubscription({
           userId,
           planTier: tier,
@@ -386,6 +833,15 @@ export async function handleStripeWebhook(req: Request, res: Response) {
           stripeSubscriptionId: subscriptionId,
           status: "active",
         });
+        if (customerId) {
+          await persistStripePaymentMethodForUser({
+            stripe,
+            userId,
+            customerId,
+            source: "stripe_subscription",
+            setAsMain: true,
+          });
+        }
       }
     } else if (
       event.type === "customer.subscription.updated" ||
@@ -420,6 +876,16 @@ export async function handleStripeWebhook(req: Request, res: Response) {
           status: subscription.status,
           currentPeriodEnd: extractCurrentPeriodEnd(subscription),
         });
+        if (active && subscription.default_payment_method) {
+          await persistStripePaymentMethodForUser({
+            stripe,
+            userId,
+            paymentMethod: subscription.default_payment_method,
+            customerId,
+            source: "stripe_subscription",
+            setAsMain: true,
+          });
+        }
       }
     }
     return res.json({ received: true });

@@ -14,6 +14,7 @@ export const users = mysqlTable("users", {
   email: varchar("email", { length: 320 }),
   loginMethod: varchar("loginMethod", { length: 64 }),
   role: mysqlEnum("role", ["user", "admin"]).default("user").notNull(),
+  tokenVersion: int("tokenVersion").default(1).notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
   lastSignedIn: timestamp("lastSignedIn").defaultNow().notNull(),
@@ -85,8 +86,69 @@ export const mcpServers = mysqlTable("mcp_servers", {
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
 });
 
+export const emailCredentials = mysqlTable("email_credentials", {
+  id: int("id").autoincrement().primaryKey(),
+  userId: int("userId").notNull().unique(),
+  email: varchar("email", { length: 320 }).notNull().unique(),
+  passwordHash: varchar("passwordHash", { length: 256 }).notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+
+export const passwordResetTokens = mysqlTable("password_reset_tokens", {
+  id: int("id").autoincrement().primaryKey(),
+  userId: int("userId").notNull(),
+  email: varchar("email", { length: 320 }).notNull(),
+  tokenHash: varchar("tokenHash", { length: 128 }).notNull().unique(),
+  expiresAt: timestamp("expiresAt").notNull(),
+  usedAt: timestamp("usedAt"),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+});
+
+export const emailOutbox = mysqlTable("email_outbox", {
+  id: varchar("id", { length: 64 }).primaryKey(),
+  idempotencyKey: varchar("idempotencyKey", { length: 180 }).notNull().unique(),
+  recipientEmail: varchar("recipientEmail", { length: 320 }).notNull(),
+  subject: varchar("subject", { length: 240 }).notNull(),
+  htmlBody: text("htmlBody").notNull(),
+  textBody: text("textBody").notNull(),
+  templateType: varchar("templateType", { length: 64 }).notNull(),
+  status: mysqlEnum("status", ["pending", "sending", "sent", "failed", "dead_letter"])
+    .default("pending")
+    .notNull(),
+  attempts: int("attempts").default(0).notNull(),
+  maxAttempts: int("maxAttempts").default(5).notNull(),
+  nextAttemptAt: timestamp("nextAttemptAt").defaultNow().notNull(),
+  providerUsed: varchar("providerUsed", { length: 64 }),
+  lastError: text("lastError"),
+  lockedAt: timestamp("lockedAt"),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  sentAt: timestamp("sentAt"),
+});
+
+export const suppressedEmails = mysqlTable("suppressed_emails", {
+  id: int("id").autoincrement().primaryKey(),
+  email: varchar("email", { length: 320 }).notNull().unique(),
+  reason: mysqlEnum("reason", ["hard_bounce", "complaint", "manual"]).notNull(),
+  provider: varchar("provider", { length: 64 }).default("webhook").notNull(),
+  sourceEventId: varchar("sourceEventId", { length: 180 }),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+});
+
+export const providerUsage = mysqlTable("provider_usage", {
+  id: int("id").autoincrement().primaryKey(),
+  provider: varchar("provider", { length: 64 }).notNull(),
+  utcDate: varchar("utcDate", { length: 16 }).notNull(),
+  count: int("count").default(0).notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+
 export type User = typeof users.$inferSelect;
 export type InsertUser = typeof users.$inferInsert;
 export type TokenBalance = typeof tokenBalances.$inferSelect;
 export type UserMemory = typeof userMemories.$inferSelect;
-
+export type EmailCredential = typeof emailCredentials.$inferSelect;
+export type PasswordResetToken = typeof passwordResetTokens.$inferSelect;
+export type EmailOutboxRow = typeof emailOutbox.$inferSelect;
+export type SuppressedEmailRow = typeof suppressedEmails.$inferSelect;
+export type ProviderUsageRow = typeof providerUsage.$inferSelect;

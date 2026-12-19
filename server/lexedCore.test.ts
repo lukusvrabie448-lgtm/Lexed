@@ -417,7 +417,7 @@ test("OAuth helpers map Firebase providers and build Microsoft & Apple authoriza
 
 test("Unauthenticated requests resolve cleanly to the non-admin guest workspace actor", async () => {
   const actor = await sdk.resolveActor({ headers: {} } as any);
-  assert.equal(actor.openId, "guest:workspace");
+  assert.match(actor.openId, /^guest:anon_[a-f0-9]+$/);
   assert.equal(actor.role, "user");
   assert.equal(actor.email, null);
   assert.ok(actor.id > 0);
@@ -835,13 +835,26 @@ test("Creative deliverable planner classifies slideshows/reports/web vs games, e
   const pngSigIndex = Buffer.from(deckZip).indexOf(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
   assert.ok(pngSigIndex > 0);
 
-  // Verify Agent tool scoping (Tavily base unaltered, Canvas VM includes generate_visual_asset)
+  // Verify Agent tool scoping (Base includes web search + docs/social/takeover; Canvas VM adds canvas_update/playtest/visual)
   assert.deepEqual(
     getAgentToolDeclarations(false).map(t => t.name),
-    ["tavily_search", "tavily_extract", "tavily_map", "tavily_crawl"]
+    [
+      "tavily_search",
+      "tavily_extract",
+      "tavily_map",
+      "tavily_crawl",
+      "workspace_write_doc",
+      "workspace_list_docs",
+      "social_browse_account",
+      "vm_request_takeover",
+    ]
   );
   assert.equal(
     getAgentToolDeclarations(true).some(t => t.name === "generate_visual_asset"),
+    true
+  );
+  assert.equal(
+    getAgentToolDeclarations(true).some(t => t.name === "vm_mouse_keyboard"),
     true
   );
 });
@@ -1085,5 +1098,376 @@ test("Multimodal attachments serialize binary media to inlineData and text/glb t
   });
   assert.match((parts[1] as { text: string }).text, /<attached_file name="notes\.txt"/);
   assert.match(formatAttachmentTextContext(parsed), /notes\.txt/);
+});
+
+test("detectUserProvidedSignals pre-fills Gmail, Docs, and social handles from user data", async () => {
+  const { detectUserProvidedSignals } = await import("./accountConnectors");
+
+  const signals = detectUserProvidedSignals({
+    user: {
+      id: 77,
+      name: "Alex Rivera",
+      email: "alex@example.com",
+      loginMethod: "google",
+    },
+    memories: ["Instagram: @alexstudio", "X handle: @alexlive"],
+    aboutYou: "Creator and designer",
+  });
+
+  const bySlug = new Map(signals.map(s => [s.slug, s]));
+  assert.equal(bySlug.get("gmail")?.suggestedHandle, "alex@example.com");
+  assert.equal(bySlug.get("instagram")?.suggestedHandle, "@alexstudio");
+  assert.equal(bySlug.get("x")?.suggestedHandle, "@alexlive");
+  assert.equal(bySlug.get("docs")?.suggestedHandle, "Alex Rivera");
+});
+
+test("Runtime keys reject mk_ Stripe Key IDs and prioritize valid GOOGLE_API_KEY while skipping invalidated keys", async () => {
+  const {
+    clearRuntimeKeyCache,
+    getGeminiKeyPool,
+    getStripeSecretKey,
+    isGeminiApiKeyInvalid,
+    isStripeKeyIdPlaceholder,
+    markGeminiApiKeyInvalid,
+  } = await import("./runtime-keys");
+
+  const prevStripe = process.env.STRIPE_SECRET_KEY;
+  const prevGoogle = process.env.GOOGLE_API_KEY;
+  const prevGemini = process.env.GEMINI_API_KEY;
+  try {
+    assert.equal(isStripeKeyIdPlaceholder("mk_1Um3ry2RY6xtCX9O9sY6Wh2b"), true);
+    assert.equal(isStripeKeyIdPlaceholder("rk_live_abc123"), false);
+
+    process.env.STRIPE_SECRET_KEY = "mk_1Um3ry2RY6xtCX9O9sY6Wh2b";
+    clearRuntimeKeyCache();
+    // Should ignore mk_ placeholder if .env contains a valid rk_ or sk_ key, or never prefer mk_ over real key
+    const resolvedStripe = getStripeSecretKey();
+    assert.equal(resolvedStripe === "" || !isStripeKeyIdPlaceholder(resolvedStripe), true);
+
+    process.env.GOOGLE_API_KEY = "AIzaTestPrimaryGoogleKey1";
+    process.env.GEMINI_API_KEY = "AIzaTestSecondaryGeminiKey2";
+    clearRuntimeKeyCache();
+
+    const pool1 = getGeminiKeyPool();
+    assert.equal(pool1[0], "AIzaTestPrimaryGoogleKey1");
+    assert.equal(pool1.includes("AIzaTestSecondaryGeminiKey2"), true);
+
+    markGeminiApiKeyInvalid("AIzaTestPrimaryGoogleKey1");
+    assert.equal(isGeminiApiKeyInvalid("AIzaTestPrimaryGoogleKey1"), true);
+    const pool2 = getGeminiKeyPool();
+    assert.equal(pool2.includes("AIzaTestPrimaryGoogleKey1"), false);
+    assert.equal(pool2[0], "AIzaTestSecondaryGeminiKey2");
+  } finally {
+    if (prevStripe === undefined) delete process.env.STRIPE_SECRET_KEY;
+    else process.env.STRIPE_SECRET_KEY = prevStripe;
+    if (prevGoogle === undefined) delete process.env.GOOGLE_API_KEY;
+    else process.env.GOOGLE_API_KEY = prevGoogle;
+    if (prevGemini === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGemini;
+    clearRuntimeKeyCache();
+  }
+});
+
+test("Native TOS connectors inject live contact/email tools and non-copy-paste rules", async () => {
+  const { activeMcpPrompt, sanitizeGeminiSchema } = await import("./mcp");
+  const {
+    acceptTosAndConnectServices,
+    buildConnectorToolsForUser,
+    disconnectTosService,
+  } = await import("./accountConnectors");
+
+  const sanitized = sanitizeGeminiSchema({
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      query: { type: "string", description: "Search query" },
+      cc: { type: ["array", "null"], items: { type: "string" } },
+    },
+    required: ["query", "ghost_field"],
+  });
+
+  assert.deepEqual(sanitized, {
+    type: "OBJECT",
+    properties: {
+      query: { type: "STRING", description: "Search query" },
+      cc: { type: "ARRAY", nullable: true, items: { type: "STRING" } },
+    },
+    required: ["query"],
+  });
+
+  const testUserId = 88201;
+  await acceptTosAndConnectServices({
+    userId: testUserId,
+    user: {
+      id: testUserId,
+      name: "Core User",
+      email: "user@gmail.com",
+      loginMethod: "google",
+    },
+    toolkitSlugs: ["gmail", "instagram"],
+    acceptTerms: true,
+  });
+
+  try {
+    const native = buildConnectorToolsForUser(testUserId);
+    assert.equal(native.termsAccepted, true);
+    assert.equal(native.bindings.has("lexed_conn_GMAIL_SEARCH_CONTACTS"), true);
+    assert.equal(native.bindings.has("lexed_conn_GMAIL_PREPARE_EMAIL"), true);
+    assert.equal(native.bindings.has("lexed_conn_SOCIAL_PREPARE_POST_INSTAGRAM"), true);
+
+    const prompt = activeMcpPrompt({
+      servers: [],
+      bindings: new Map(),
+      failures: [],
+      ownerUserId: testUserId,
+      connectedAccounts: native.accounts,
+      connectorBindings: native.bindings,
+    });
+
+    assert.equal(prompt.includes("gmail (ACTIVE, user@gmail.com)"), true);
+    assert.equal(prompt.includes("NEVER tell the user to 'copy and paste'"), true);
+    assert.equal(prompt.includes("lexed_conn_GMAIL_SEARCH_CONTACTS"), true);
+  } finally {
+    disconnectTosService(testUserId, "gmail");
+    disconnectTosService(testUserId, "instagram");
+  }
+});
+
+test("Cloud hydration restores preferences, instructions, and deduplicated memories without duplicates", async () => {
+  const uid = `cloud-hydrate-${Date.now()}`;
+  await db.upsertUser({
+    openId: uid,
+    name: "Cloud User",
+    email: "cloud@example.com",
+    loginMethod: "google",
+    role: "user",
+  });
+  const user = await db.getUserByOpenId(uid);
+  assert.ok(user);
+
+  await db.saveUserMemory(user.id, "Prefers concise bullet points");
+
+  const hydrated = await db.hydrateUserFromCloud(user.id, {
+    preferences: {
+      baseStyle: "Nerd",
+      nickname: "Alex",
+      voiceTone: "Executive",
+      memoryEnabled: true,
+    },
+    instructions: [
+      {
+        id: "rule-1",
+        title: "Be brief",
+        rule: "Always keep answers under 5 bullets unless asked.",
+        enabled: true,
+      },
+    ],
+    memories: [
+      "prefers concise bullet points",
+      "Works on TypeScript web apps",
+    ],
+  });
+
+  assert.equal(hydrated.settings.baseStyle, "Nerd");
+  assert.equal(hydrated.settings.nickname, "Alex");
+  assert.equal(hydrated.settings.voiceTone, "Executive");
+  assert.equal(hydrated.settings.instructions.length, 1);
+  assert.equal(hydrated.settings.instructions[0]?.id, "rule-1");
+
+  const memories = await db.listUserMemories(user.id);
+  assert.equal(memories.length, 2);
+  assert.equal(memories.some(m => m.content === "Works on TypeScript web apps"), true);
+
+  const storePath = path.resolve(process.cwd(), ".lexed-data", "store.json");
+  if (fs.existsSync(storePath)) {
+    const raw = JSON.parse(fs.readFileSync(storePath, "utf8")) as {
+      users?: Array<{ id: number; openId: string }>;
+      tokenBalances?: Array<{ userId: number }>;
+      memories?: Array<{ userId: number }>;
+      userSettings?: Array<{ userId: number }>;
+    };
+    raw.users = (raw.users ?? []).filter(u => u.openId !== uid);
+    raw.tokenBalances = (raw.tokenBalances ?? []).filter(t => t.userId !== user.id);
+    raw.memories = (raw.memories ?? []).filter(m => m.userId !== user.id);
+    raw.userSettings = (raw.userSettings ?? []).filter(s => s.userId !== user.id);
+    fs.writeFileSync(storePath, JSON.stringify(raw, null, 2), "utf8");
+  }
+});
+
+test("Saved payment methods strictly omit CVC, promote newly added cards to main, and compute green check eligibility", async () => {
+  const {
+    detectCardBrandFromNumber,
+    isCardExpired,
+    passesLuhnCheck,
+    sanitizeCardSubmissionToSafeMetadata,
+    shouldShowPaymentMethodCheck,
+  } = await import("../shared/paymentMethods");
+
+  const refNow = new Date(Date.UTC(2026, 6, 15)); // July 2026
+  assert.equal(detectCardBrandFromNumber("4242 4242"), "visa");
+  assert.equal(detectCardBrandFromNumber("5555 5555"), "mastercard");
+  assert.equal(passesLuhnCheck("4242424242424242"), true);
+  assert.equal(passesLuhnCheck("4242424242424243"), false);
+  assert.equal(isCardExpired(6, 2026, refNow), true);
+  assert.equal(isCardExpired(8, 2026, refNow), false);
+
+  // Active usable card or active main card gets the green check; paused or expired non-main does not
+  assert.equal(
+    shouldShowPaymentMethodCheck(
+      { status: "active", expMonth: 8, expYear: 2028, isDefault: false },
+      refNow
+    ),
+    true
+  );
+  assert.equal(
+    shouldShowPaymentMethodCheck(
+      { status: "active", expMonth: 8, expYear: 2028, isDefault: true },
+      refNow
+    ),
+    true
+  );
+  assert.equal(
+    shouldShowPaymentMethodCheck(
+      { status: "inactive", expMonth: 8, expYear: 2028, isDefault: true },
+      refNow
+    ),
+    false
+  );
+  assert.equal(
+    shouldShowPaymentMethodCheck(
+      { status: "active", expMonth: 1, expYear: 2025, isDefault: false },
+      refNow
+    ),
+    false
+  );
+
+  const sanitized = sanitizeCardSubmissionToSafeMetadata(
+    {
+      holderName: "Lukus Vrabie",
+      cardNumber: "4242 4242 4242 4242",
+      expiry: "12/30",
+    },
+    refNow
+  );
+  assert.equal(sanitized.ok, true);
+  if (sanitized.ok) {
+    assert.deepEqual(sanitized.data, {
+      brand: "visa",
+      last4: "4242",
+      expMonth: 12,
+      expYear: 2030,
+      holderName: "Lukus Vrabie",
+    });
+    assert.equal("cvc" in sanitized.data, false);
+    assert.equal("cvv" in sanitized.data, false);
+    assert.equal("cardNumber" in sanitized.data, false);
+  }
+
+  const uid = `pay-test-${Date.now()}`;
+  await db.upsertUser({
+    openId: uid,
+    name: "Billing User",
+    email: "billing@example.com",
+    loginMethod: "google",
+    role: "user",
+  });
+  const user = await db.getUserByOpenId(uid);
+  assert.ok(user);
+
+  const subCard = await db.upsertUserPaymentMethod(user.id, {
+    brand: "visa",
+    last4: "4242",
+    expMonth: 10,
+    expYear: 2029,
+    holderName: "Billing User",
+    source: "stripe_subscription",
+    stripePaymentMethodId: "pm_sub_12345",
+    setAsMain: true,
+  });
+  assert.equal(subCard.isDefault, true);
+  assert.equal("cvc" in subCard, false);
+
+  // Adding another card (with no purchase) promotes it to main and demotes previous main card
+  const secondCard = await db.upsertUserPaymentMethod(user.id, {
+    brand: "mastercard",
+    last4: "4444",
+    expMonth: 11,
+    expYear: 2030,
+    holderName: "Billing User",
+    source: "manual",
+    setAsMain: true,
+  });
+  assert.equal(secondCard.isDefault, true);
+
+  const cardsAfterSecond = await db.listUserPaymentMethods(user.id);
+  assert.equal(cardsAfterSecond.length, 2);
+  assert.equal(cardsAfterSecond[0]?.last4, "4444");
+  assert.equal(cardsAfterSecond[0]?.isDefault, true);
+  assert.equal(cardsAfterSecond[1]?.last4, "4242");
+  assert.equal(cardsAfterSecond[1]?.isDefault, false);
+
+  // Pausing updates status cleanly
+  const paused = await db.setUserPaymentMethodStatus(user.id, secondCard.id, "inactive");
+  assert.equal(paused?.status, "inactive");
+
+  // Deleting main card promotes the remaining active card
+  const removed = await db.deleteUserPaymentMethod(user.id, secondCard.id);
+  assert.equal(removed?.id, secondCard.id);
+  const afterDelete = await db.listUserPaymentMethods(user.id);
+  assert.equal(afterDelete.length, 1);
+  assert.equal(afterDelete[0]?.id, subCard.id);
+  assert.equal(afterDelete[0]?.isDefault, true);
+
+  // Cloud hydration restores saved card without duplicating existing one
+  await db.hydrateUserFromCloud(user.id, {
+    paymentMethods: [
+      {
+        id: subCard.id,
+        brand: "visa",
+        last4: "4242",
+        expMonth: 10,
+        expYear: 2029,
+        holderName: "Billing User",
+        isDefault: true,
+        status: "active",
+        source: "stripe_subscription",
+        stripePaymentMethodId: "pm_sub_12345",
+        createdAtMs: subCard.createdAtMs,
+        updatedAtMs: subCard.updatedAtMs,
+      },
+      {
+        id: "cloud-card-2",
+        brand: "amex",
+        last4: "0005",
+        expMonth: 5,
+        expYear: 2031,
+        holderName: "Billing User",
+        isDefault: false,
+        status: "active",
+        source: "stripe_setup",
+        stripePaymentMethodId: "",
+        createdAtMs: Date.now() - 5000,
+        updatedAtMs: Date.now() - 5000,
+      },
+    ],
+  });
+
+  const afterCloud = await db.listUserPaymentMethods(user.id);
+  assert.equal(afterCloud.length, 2);
+  assert.equal(afterCloud.some(c => c.last4 === "0005"), true);
+
+  const storePath = path.resolve(process.cwd(), ".lexed-data", "store.json");
+  if (fs.existsSync(storePath)) {
+    const raw = JSON.parse(fs.readFileSync(storePath, "utf8")) as {
+      users?: Array<{ id: number; openId: string }>;
+      tokenBalances?: Array<{ userId: number }>;
+      paymentMethods?: Array<{ userId: number }>;
+    };
+    raw.users = (raw.users ?? []).filter(u => u.openId !== uid);
+    raw.tokenBalances = (raw.tokenBalances ?? []).filter(t => t.userId !== user.id);
+    raw.paymentMethods = (raw.paymentMethods ?? []).filter(p => p.userId !== user.id);
+    fs.writeFileSync(storePath, JSON.stringify(raw, null, 2), "utf8");
+  }
 });
 

@@ -82,10 +82,10 @@ export async function inspectCallerAccess(
     };
   }
 
-  const actor = await sdk.getOrCreateGuestUser();
   const guestKey = await resolveOrIssueGuestKey(req, res, {
     issueCookie: Boolean(options?.issueCookie),
   });
+  const actor = await sdk.getOrCreateGuestUser(req, res);
   const guestUsesUsed = await getGuestUsesUsed(guestKey);
   return {
     user: null,

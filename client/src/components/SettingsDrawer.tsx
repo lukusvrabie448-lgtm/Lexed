@@ -1,12 +1,16 @@
 import {
   Check,
+  CheckCircle2,
   ChevronDown,
   Copy,
+  CreditCard,
   Database,
   ExternalLink,
   Globe2,
+  PauseCircle,
   Pencil,
   Play,
+  PlayCircle,
   Plus,
   RefreshCw,
   Settings,
@@ -20,16 +24,44 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import { getAuthHeaders } from "@/lib/firebase";
+import {
+  deleteFirestoreInstruction,
+  deleteFirestoreMemoryByContent,
+  deleteFirestorePaymentMethod,
+  getAuthHeaders,
+  saveFirestoreInstruction,
+  saveFirestoreMemory,
+  saveFirestorePaymentMethod,
+  saveFirestorePreferences,
+  setDefaultFirestorePaymentMethod,
+  setStatusFirestorePaymentMethod,
+} from "@/lib/firebase";
 import { trpc } from "@/lib/trpc";
 import {
   isProModel,
+  isUltraModel,
   PRO_DAILY_TOKENS,
   PRO_PRICE_LABEL,
   ULTRA_DAILY_TOKENS,
   ULTRA_PRICE_LABEL,
   type PlanTier,
 } from "@shared/accessTier";
+import {
+  getNextRotatedVoice,
+  LEXED_CORE_VOICES,
+} from "@shared/voices";
+import {
+  detectCardBrandFromNumber,
+  formatCardBrandLabel,
+  formatCardNumberDisplay,
+  formatExpiryDisplay,
+  isCardExpired,
+  MAX_SAVED_PAYMENT_METHODS,
+  sanitizeCardSubmissionToSafeMetadata,
+  shouldShowPaymentMethodCheck,
+  stripNonDigits,
+  type SavedPaymentMethodSummary,
+} from "@shared/paymentMethods";
 
 export type VoiceOptionItem = {
   id: string;
@@ -90,7 +122,7 @@ type SettingsDrawerProps = {
   onChangeModel: (model: string) => void;
   thinking: string;
   onChangeThinking: (thinking: string) => void;
-  models: ReadonlyArray<{ name: string; note: string; pro?: boolean }>;
+  models: ReadonlyArray<{ name: string; note: string; pro?: boolean; ultra?: boolean }>;
   thinkingModes: ReadonlyArray<{ id: string; cost: string }>;
   conversations: ChatSummaryItem[];
   onDeleteConversation: (id: string) => void;
@@ -102,6 +134,7 @@ type SettingsDrawerProps = {
   planTier?: PlanTier;
   hasPro?: boolean;
   hasUltra?: boolean;
+  stripeConfigured?: boolean;
   isGuest?: boolean;
   onOpenUpgrade?: (reason?: string) => void;
   onOpenLogin?: () => void;
@@ -135,6 +168,7 @@ export function SettingsDrawer({
   planTier = "free",
   hasPro = false,
   hasUltra = false,
+  stripeConfigured = false,
   isGuest = false,
   onOpenUpgrade,
   onOpenLogin,
@@ -143,19 +177,35 @@ export function SettingsDrawer({
   const [styleMenuOpen, setStyleMenuOpen] = useState(false);
   const styleMenuRef = useRef<HTMLDivElement | null>(null);
 
-  const settingsQuery = trpc.lexed.settings.get.useQuery();
-  const memoriesQuery = trpc.lexed.memory.list.useQuery();
-  const mcpQuery = trpc.lexed.mcp.list.useQuery();
-  const recordingsQuery = trpc.lexed.activity.listRecordings.useQuery();
-  const publicLinksQuery = trpc.lexed.activity.listPublicLinks.useQuery();
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab]);
+
+  const settingsQuery = trpc.lexed.settings.get.useQuery(undefined, { enabled: !isGuest });
+  const memoriesQuery = trpc.lexed.memory.list.useQuery(undefined, { enabled: !isGuest });
+  const mcpQuery = trpc.lexed.mcp.list.useQuery(undefined, { enabled: !isGuest });
+  const recordingsQuery = trpc.lexed.activity.listRecordings.useQuery(undefined, { enabled: !isGuest });
+  const publicLinksQuery = trpc.lexed.activity.listPublicLinks.useQuery(undefined, { enabled: !isGuest });
+  const paymentMethodsQuery = trpc.lexed.paymentMethods.list.useQuery(undefined, {
+    enabled: !isGuest,
+  });
 
   const [customInstructionsDraft, setCustomInstructionsDraft] = useState("");
   const [nicknameDraft, setNicknameDraft] = useState("");
   const [aboutYouDraft, setAboutYouDraft] = useState("");
   const [showSavedRules, setShowSavedRules] = useState(false);
 
+  const [showAddCard, setShowAddCard] = useState(false);
+  const [cardHolderDraft, setCardHolderDraft] = useState("");
+  const [cardNumberDraft, setCardNumberDraft] = useState("");
+  const [cardExpiryDraft, setCardExpiryDraft] = useState("");
+  const [cardFormError, setCardFormError] = useState("");
+  const [stripeSetupLoading, setStripeSetupLoading] = useState(false);
+  const stripeMethodsSyncedRef = useRef(false);
+
   const updateSettingsMutation = trpc.lexed.settings.update.useMutation({
-    onSuccess: data => {
+    onSuccess: (data, variables) => {
+      void saveFirestorePreferences(variables);
       void settingsQuery.refetch();
       void mcpQuery.refetch();
       if (data.autoDeleteMonths) {
@@ -164,7 +214,13 @@ export function SettingsDrawer({
     },
   });
   const addInstructionMutation = trpc.lexed.settings.addInstruction.useMutation({
-    onSuccess: () => {
+    onSuccess: created => {
+      void saveFirestoreInstruction({
+        id: created.id,
+        title: created.title,
+        rule: created.rule,
+        enabled: created.enabled,
+      });
       void settingsQuery.refetch();
       setInstructionTitleDraft("");
       setInstructionRuleDraft("");
@@ -172,17 +228,27 @@ export function SettingsDrawer({
     },
   });
   const updateInstructionMutation = trpc.lexed.settings.updateInstruction.useMutation({
-    onSuccess: () => {
+    onSuccess: updated => {
+      void saveFirestoreInstruction({
+        id: updated.id,
+        title: updated.title,
+        rule: updated.rule,
+        enabled: updated.enabled,
+      });
       void settingsQuery.refetch();
       setEditingRuleId(null);
     },
   });
   const deleteInstructionMutation = trpc.lexed.settings.deleteInstruction.useMutation({
-    onSuccess: () => void settingsQuery.refetch(),
+    onSuccess: (_res, variables) => {
+      void deleteFirestoreInstruction(variables.id);
+      void settingsQuery.refetch();
+    },
   });
 
   const saveMemoryMutation = trpc.lexed.memory.save.useMutation({
-    onSuccess: () => {
+    onSuccess: (_res, variables) => {
+      void saveFirestoreMemory(variables.content);
       void memoriesQuery.refetch();
       setMemoryDraft("");
     },
@@ -229,6 +295,11 @@ export function SettingsDrawer({
       toast.success("Public link deleted.");
     },
   });
+
+  const addPaymentMethodMutation = trpc.lexed.paymentMethods.add.useMutation();
+  const setMainPaymentMethodMutation = trpc.lexed.paymentMethods.setMain.useMutation();
+  const setPaymentMethodStatusMutation = trpc.lexed.paymentMethods.setStatus.useMutation();
+  const deletePaymentMethodMutation = trpc.lexed.paymentMethods.remove.useMutation();
 
   const [showAddInstruction, setShowAddInstruction] = useState(false);
   const [instructionTitleDraft, setInstructionTitleDraft] = useState("");
@@ -315,6 +386,48 @@ export function SettingsDrawer({
     };
   }, []);
 
+  useEffect(() => {
+    if (
+      activeTab !== "account" ||
+      isGuest ||
+      !stripeConfigured ||
+      stripeMethodsSyncedRef.current
+    ) {
+      return;
+    }
+    stripeMethodsSyncedRef.current = true;
+    void (async () => {
+      try {
+        const res = await fetch("/api/stripe/payment-methods", {
+          credentials: "include",
+          headers: { ...(await getAuthHeaders()) },
+        });
+        if (!res.ok) return;
+        const data = (await res.json().catch(() => null)) as {
+          paymentMethods?: SavedPaymentMethodSummary[];
+        } | null;
+        if (!data?.paymentMethods?.length) return;
+        for (const pm of data.paymentMethods) {
+          await saveFirestorePaymentMethod({
+            id: pm.id,
+            brand: pm.brand,
+            last4: pm.last4,
+            expMonth: pm.expMonth,
+            expYear: pm.expYear,
+            holderName: pm.holderName,
+            source: pm.source,
+            stripePaymentMethodId: pm.stripePaymentMethodId,
+            status: pm.status,
+            setAsMain: pm.isDefault,
+          });
+        }
+        void paymentMethodsQuery.refetch();
+      } catch {
+        // Non-blocking Stripe sync on Account tab open
+      }
+    })();
+  }, [activeTab, isGuest, stripeConfigured]);
+
   const settings = settingsQuery.data;
   const enableCustomization = settings?.enableCustomization ?? true;
   const baseStyle = (settings?.baseStyle ?? "Default") as BaseStyleId;
@@ -329,39 +442,163 @@ export function SettingsDrawer({
   const mcpActivityDisabled = Boolean(mcpQuery.data?.activityDisabled);
   const recordings = recordingsQuery.data ?? [];
   const publicLinks = publicLinksQuery.data ?? [];
+  const savedPaymentMethods = paymentMethodsQuery.data ?? [];
+
+  const detectedCardBrand = detectCardBrandFromNumber(cardNumberDraft);
+
+  const handleSaveManualCard = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setCardFormError("");
+    const sanitized = sanitizeCardSubmissionToSafeMetadata({
+      holderName: cardHolderDraft,
+      cardNumber: cardNumberDraft,
+      expiry: cardExpiryDraft,
+    });
+    if (!sanitized.ok) {
+      setCardFormError(sanitized.error);
+      return;
+    }
+
+    // Clear raw card number from client memory before async persistence
+    setCardNumberDraft("");
+    try {
+      const saved = await addPaymentMethodMutation.mutateAsync({
+        brand: sanitized.data.brand,
+        last4: sanitized.data.last4,
+        expMonth: sanitized.data.expMonth,
+        expYear: sanitized.data.expYear,
+        holderName: sanitized.data.holderName,
+        source: "manual",
+        setAsMain: true,
+      });
+      await saveFirestorePaymentMethod({
+        id: saved.id,
+        brand: saved.brand,
+        last4: saved.last4,
+        expMonth: saved.expMonth,
+        expYear: saved.expYear,
+        holderName: saved.holderName,
+        source: saved.source,
+        stripePaymentMethodId: saved.stripePaymentMethodId,
+        status: saved.status,
+        setAsMain: true,
+      });
+      await paymentMethodsQuery.refetch();
+      setCardHolderDraft("");
+      setCardExpiryDraft("");
+      setShowAddCard(false);
+      toast.success(
+        `${formatCardBrandLabel(saved.brand)} •••• ${saved.last4} saved as your main payment method (no charge).`
+      );
+    } catch (error) {
+      setCardFormError(
+        error instanceof Error ? error.message : "Could not save payment method."
+      );
+    }
+  };
+
+  const handleStartStripeCardSetup = async () => {
+    setStripeSetupLoading(true);
+    setCardFormError("");
+    try {
+      const res = await fetch("/api/stripe/setup-session", {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "content-type": "application/json",
+          ...(await getAuthHeaders()),
+        },
+      });
+      const data = (await res.json().catch(() => null)) as {
+        url?: string;
+        message?: string;
+      } | null;
+      if (!res.ok || !data?.url) {
+        throw new Error(data?.message || "Could not launch Stripe card setup.");
+      }
+      if (window.top && window.top !== window.self) {
+        try {
+          window.top.location.href = data.url;
+          return;
+        } catch {
+          window.location.href = data.url;
+          return;
+        }
+      }
+      window.location.href = data.url;
+    } catch (error) {
+      toast.error(
+        error instanceof Error ? error.message : "Could not launch Stripe card setup."
+      );
+      setStripeSetupLoading(false);
+    }
+  };
+
+  type CardActionTarget = Pick<
+    SavedPaymentMethodSummary,
+    "id" | "brand" | "last4" | "status" | "isDefault"
+  >;
+
+  const handleSetMainCard = async (card: CardActionTarget) => {
+    try {
+      await setMainPaymentMethodMutation.mutateAsync({ id: card.id });
+      await setDefaultFirestorePaymentMethod(card.id);
+      await paymentMethodsQuery.refetch();
+      toast.success(
+        `${formatCardBrandLabel(card.brand)} •••• ${card.last4} is now your main payment method.`
+      );
+    } catch (error) {
+      toast.error(
+        error instanceof Error ? error.message : "Could not update main payment method."
+      );
+    }
+  };
+
+  const handleToggleCardStatus = async (card: CardActionTarget) => {
+    const nextStatus = card.status === "active" ? "inactive" : "active";
+    try {
+      await setPaymentMethodStatusMutation.mutateAsync({
+        id: card.id,
+        status: nextStatus,
+      });
+      await setStatusFirestorePaymentMethod(card.id, nextStatus);
+      await paymentMethodsQuery.refetch();
+      toast.success(
+        nextStatus === "active"
+          ? `${formatCardBrandLabel(card.brand)} •••• ${card.last4} marked active.`
+          : `${formatCardBrandLabel(card.brand)} •••• ${card.last4} paused.`
+      );
+    } catch (error) {
+      toast.error(
+        error instanceof Error ? error.message : "Could not update card status."
+      );
+    }
+  };
+
+  const handleDeleteCard = async (card: CardActionTarget) => {
+    try {
+      await deletePaymentMethodMutation.mutateAsync({ id: card.id });
+      await deleteFirestorePaymentMethod(card.id);
+      await paymentMethodsQuery.refetch();
+      toast.success(
+        `Removed ${formatCardBrandLabel(card.brand)} •••• ${card.last4}.`
+      );
+    } catch (error) {
+      toast.error(
+        error instanceof Error ? error.message : "Could not remove payment method."
+      );
+    }
+  };
 
   const minimizedVoices = useMemo(() => {
-    const CUSTOM_NAMES: Record<string, string> = {
-      troy: "Atlas",
-      diana: "Nova",
-      autumn: "Lyra",
-      daniel: "Orion",
-      kore: "Aria",
-      puck: "Kairo",
-    };
-    const fallbackList: Array<{ id: string; label: string; provider?: "groq" | "tavus" | "google" }> = [
-      { id: "troy", label: "Atlas", provider: "groq" },
-      { id: "diana", label: "Nova", provider: "groq" },
-      { id: "autumn", label: "Lyra", provider: "groq" },
-      { id: "daniel", label: "Orion", provider: "groq" },
-      { id: "Kore", label: "Aria", provider: "google" },
-    ];
-    if (!voices.length) return fallbackList;
-    const seen = new Set<string>();
-    const compact: Array<{ id: string; label: string; provider?: "groq" | "tavus" | "google" }> = [];
-    for (const v of voices) {
-      const cleanName =
-        CUSTOM_NAMES[v.id.toLowerCase()] ||
-        (v.id.startsWith("tavus-") ? v.name.split("·")[0].trim() || "Vesper" : v.name.split("·")[0].trim()) ||
-        v.id;
-      const key = cleanName.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      compact.push({ id: v.id, label: cleanName, provider: v.provider });
-      if (compact.length >= 5) break;
-    }
-    return compact;
-  }, [voices]);
+    return LEXED_CORE_VOICES.map(v => ({
+      id: v.id,
+      label: v.name,
+      toneLabel: v.tone,
+      toneStyle: v.toneStyle,
+      provider: v.provider,
+    }));
+  }, []);
 
   const activeStyleOption =
     BASE_STYLE_OPTIONS.find(opt => opt.id === baseStyle) ?? BASE_STYLE_OPTIONS[0];
@@ -407,13 +644,54 @@ export function SettingsDrawer({
   const handlePreviewVoice = async () => {
     if (previewPlaying) {
       previewAudioRef.current?.pause();
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
       setPreviewPlaying(false);
       return;
     }
     setPreviewPlaying(true);
+
+    const sampleText = `Hello! This is Lexed speaking in a ${selectedTone.toLowerCase()} voice style.`;
+    const chosen = voices.find(v => v.id === selectedVoice);
+
+    const playBrowserFallback = async (): Promise<boolean> => {
+      if (typeof window === "undefined" || !("speechSynthesis" in window)) return false;
+      window.speechSynthesis.cancel();
+      let sysVoices = window.speechSynthesis.getVoices();
+      if (sysVoices.length === 0) {
+        await new Promise<void>(resolve => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            window.speechSynthesis.removeEventListener?.("voiceschanged", finish);
+            resolve();
+          };
+          window.speechSynthesis.addEventListener?.("voiceschanged", finish);
+          window.setTimeout(finish, 250);
+        });
+        sysVoices = window.speechSynthesis.getVoices();
+      }
+      const utterance = new SpeechSynthesisUtterance(sampleText);
+      const preferred =
+        sysVoices.find(v => chosen && v.name.toLowerCase().includes(chosen.name.toLowerCase())) ??
+        sysVoices.find(v =>
+          chosen?.group === "Female"
+            ? /female|samantha|victoria|zira|karen|aria/i.test(v.name)
+            : /male|daniel|david|alex|george/i.test(v.name)
+        ) ??
+        sysVoices.find(v => v.lang.startsWith("en"));
+      if (preferred) utterance.voice = preferred;
+      utterance.rate = selectedTone === "Energetic" ? 1.08 : selectedTone === "Calm" ? 0.94 : 1.01;
+      utterance.pitch = chosen?.group === "Female" ? 1.05 : 0.96;
+      utterance.onend = () => setPreviewPlaying(false);
+      utterance.onerror = () => setPreviewPlaying(false);
+      window.speechSynthesis.speak(utterance);
+      return true;
+    };
+
     try {
-      const sampleText = `Hello! This is Lexed speaking in a ${selectedTone.toLowerCase()} voice style.`;
-      const chosen = voices.find(v => v.id === selectedVoice);
       const res = await fetch("/api/speech/synthesize", {
         method: "POST",
         credentials: "include",
@@ -431,6 +709,9 @@ export function SettingsDrawer({
         throw new Error(err?.message || "Voice preview is unavailable right now.");
       }
       const blob = await res.blob();
+      if (blob.size < 64) {
+        throw new Error("Voice audio stream returned empty.");
+      }
       const url = URL.createObjectURL(blob);
       if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
       previewUrlRef.current = url;
@@ -440,11 +721,20 @@ export function SettingsDrawer({
         setPreviewPlaying(false);
         void recordingsQuery.refetch();
       };
-      audio.onerror = () => setPreviewPlaying(false);
+      audio.onerror = () => {
+        void playBrowserFallback().then(started => {
+          if (!started) setPreviewPlaying(false);
+        });
+      };
       await audio.play();
     } catch (error) {
-      setPreviewPlaying(false);
-      toast.error(error instanceof Error ? error.message : "Could not preview voice.");
+      const startedFallback = await playBrowserFallback().catch(() => false);
+      if (!startedFallback) {
+        setPreviewPlaying(false);
+        toast.error(error instanceof Error ? error.message : "Could not preview voice.");
+      } else {
+        toast.info("Playing local voice preview while cloud voice reconnects.");
+      }
     }
   };
 
@@ -467,6 +757,45 @@ export function SettingsDrawer({
     { id: "data", label: "Data controls", icon: Database },
     { id: "account", label: "Account", icon: UserCheck },
   ];
+
+  if (isGuest) {
+    return (
+      <div className="settings-shell">
+        <aside className="settings-nav" aria-label="Settings sections">
+          <div className="settings-nav-top">
+            <button
+              type="button"
+              className="settings-close-btn"
+              onClick={onClose}
+              aria-label="Close settings"
+            >
+              <X size={18} />
+            </button>
+          </div>
+        </aside>
+        <div className="settings-main">
+          <div className="settings-panel-body">
+            <h3 className="settings-panel-title">Sign in required for Settings</h3>
+            <p className="lexed-pro-sub">
+              Guest mode is limited to basic chat tries. Sign in with Google or email to unlock Settings, Voiceover, Saved Memory, Custom Skills, and Saved Cards.
+            </p>
+            <div className="settings-done-row">
+              <button
+                type="button"
+                className="lexed-pro-cta lexed-reflective-cta"
+                onClick={() => {
+                  onClose();
+                  onOpenLogin?.();
+                }}
+              >
+                <span>Sign in to unlock Settings</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="settings-shell">
@@ -918,7 +1247,10 @@ export function SettingsDrawer({
                         type="button"
                         className="lexed-icon-btn danger"
                         aria-label={`Delete memory ${memory.content.slice(0, 28)}`}
-                        onClick={() => deleteMemoryMutation.mutate({ id: memory.id })}
+                        onClick={() => {
+                          void deleteFirestoreMemoryByContent(memory.content);
+                          deleteMemoryMutation.mutate({ id: memory.id });
+                        }}
                       >
                         <Trash2 size={13} />
                       </button>
@@ -936,8 +1268,22 @@ export function SettingsDrawer({
 
             <div className="lexed-voice-glass-bar" role="region" aria-label="Voice options bar">
               <div className="lexed-voice-bar-head">
-                <span className="lexed-voice-bar-title">Voice</span>
+                <span className="lexed-voice-bar-title">
+                  Voice · {minimizedVoices.find(v => v.id.toLowerCase() === selectedVoice.toLowerCase())?.toneLabel ?? "Warm · Studio"}
+                </span>
                 <div className="lexed-voice-bar-actions">
+                  <button
+                    type="button"
+                    className="tiny-action"
+                    onClick={() => {
+                      const next = getNextRotatedVoice(selectedVoice);
+                      handleVoiceChange(next.id);
+                      handleToneChange(next.toneStyle);
+                    }}
+                    title="Rotate through Atlas, Clara (British), Marcus (Deep), and Leo (Energetic)"
+                  >
+                    <RefreshCw size={12} /> Rotate tone
+                  </button>
                   <select
                     className="lexed-voice-tone-mini"
                     value={selectedTone}
@@ -975,9 +1321,13 @@ export function SettingsDrawer({
                         role="radio"
                         aria-checked={active}
                         className={`lexed-voice-bar-pill ${active ? "active" : ""}`}
-                        onClick={() => handleVoiceChange(voice.id)}
+                        onClick={() => {
+                          handleVoiceChange(voice.id);
+                          handleToneChange(voice.toneStyle);
+                        }}
                       >
-                        {voice.label}
+                        <span>{voice.label}</span>
+                        <small className="lexed-voice-pill-tone">{voice.toneLabel}</small>
                       </button>
                     );
                   })
@@ -992,7 +1342,11 @@ export function SettingsDrawer({
                   value={model}
                   onChange={e => {
                     const nextModel = e.target.value;
-                    if (!hasPro && isProModel(nextModel)) {
+                    if (isUltraModel(nextModel) && !hasUltra) {
+                      onOpenUpgrade?.(`${nextModel} is an Ultra model`);
+                      return;
+                    }
+                    if (isProModel(nextModel) && !hasPro) {
                       onOpenUpgrade?.(`${nextModel} is a Pro model`);
                       return;
                     }
@@ -1002,7 +1356,7 @@ export function SettingsDrawer({
                 >
                   {models.map(item => (
                     <option key={item.name} value={item.name}>
-                      {item.pro ? `${item.name} · Pro` : item.name}
+                      {item.ultra ? `${item.name} · Ultra` : item.pro ? `${item.name} · Pro` : item.name}
                     </option>
                   ))}
                 </select>
@@ -1373,11 +1727,11 @@ export function SettingsDrawer({
                 </strong>
                 <p>
                   {planTier === "owner"
-                    ? "All models, Lexed Code, and unlimited tokens are active."
+                    ? "All models, Agent Mode, Lexed Code, and unlimited tokens are active."
                     : planTier === "ultra" || hasUltra
-                      ? `${ULTRA_DAILY_TOKENS.toLocaleString()} daily token refresh, all Pro models, and Lexed Code are active.`
+                      ? `${ULTRA_DAILY_TOKENS.toLocaleString()} daily token refresh, Nore 5.1, Nore 5.2, Agent Mode, all Pro models, and Lexed Code are active.`
                       : planTier === "pro" || hasPro
-                        ? `Jaer 4.8, Nore 5.1, Nore 5.2, Lexed Code, and ${PRO_DAILY_TOKENS.toLocaleString()} daily tokens are active. Upgrade to Ultra (${ULTRA_PRICE_LABEL}) for ${ULTRA_DAILY_TOKENS.toLocaleString()} tokens/day.`
+                        ? `Jaer 4.5, Jaer 4.8, Maer 4.3, Lexed Code, and ${PRO_DAILY_TOKENS.toLocaleString()} daily tokens are active. Upgrade to Ultra (${ULTRA_PRICE_LABEL}) for Nore 5.1, Nore 5.2, Agent Mode, and ${ULTRA_DAILY_TOKENS.toLocaleString()} tokens/day.`
                         : `Upgrade to Pro (${PRO_PRICE_LABEL} · ${PRO_DAILY_TOKENS.toLocaleString()} tokens/day) or Ultra (${ULTRA_PRICE_LABEL} · ${ULTRA_DAILY_TOKENS.toLocaleString()} tokens/day).`}
                 </p>
               </div>
@@ -1403,10 +1757,237 @@ export function SettingsDrawer({
               )}
             </div>
 
+            <div className="settings-section-divider" />
+
+            <div className="settings-block" data-testid="saved-payment-methods">
+              <div className="lexed-settings-row-head">
+                <div className="lexed-settings-copy">
+                  <strong>
+                    Saved payment methods ({savedPaymentMethods.length} / {MAX_SAVED_PAYMENT_METHODS})
+                  </strong>
+                  <p>
+                    CVC is strictly never saved. Saving a card ($0) never charges you unless you subscribe or buy a token pack. Maximum {MAX_SAVED_PAYMENT_METHODS} cards; delete any card anytime, even if you only have 1.
+                  </p>
+                </div>
+                {!isGuest && savedPaymentMethods.length < MAX_SAVED_PAYMENT_METHODS && (
+                  <button
+                    type="button"
+                    className="tiny-action"
+                    onClick={() => {
+                      setCardFormError("");
+                      setShowAddCard(v => !v);
+                    }}
+                  >
+                    <Plus size={12} /> {showAddCard ? "Cancel" : "Add card"}
+                  </button>
+                )}
+              </div>
+
+              {!isGuest && savedPaymentMethods.length >= MAX_SAVED_PAYMENT_METHODS && (
+                <div className="lexed-empty-line">
+                  Maximum of {MAX_SAVED_PAYMENT_METHODS} saved cards reached — delete one below if you want to add another.
+                </div>
+              )}
+
+              {isGuest ? (
+                <div className="lexed-empty-line">
+                  Sign in to save a payment method or sync cards used during subscription checkout.
+                </div>
+              ) : (
+                <>
+                  {showAddCard && savedPaymentMethods.length < MAX_SAVED_PAYMENT_METHODS && (
+                    <form
+                      className="vault-form payment-add-form"
+                      onSubmit={event => void handleSaveManualCard(event)}
+                      autoComplete="on"
+                    >
+                      <input
+                        value={cardHolderDraft}
+                        onChange={e => setCardHolderDraft(e.target.value)}
+                        placeholder="Cardholder name"
+                        aria-label="Cardholder name"
+                        autoComplete="cc-name"
+                        maxLength={100}
+                        required
+                      />
+                      <div className="payment-number-row">
+                        <input
+                          value={cardNumberDraft}
+                          onChange={e =>
+                            setCardNumberDraft(formatCardNumberDisplay(e.target.value))
+                          }
+                          placeholder="Card number (only last 4 digits stored)"
+                          aria-label="Card number"
+                          inputMode="numeric"
+                          autoComplete="cc-number"
+                          maxLength={23}
+                          required
+                        />
+                        <span className="payment-brand-hint">
+                          {formatCardBrandLabel(detectedCardBrand)}
+                        </span>
+                      </div>
+                      <div className="payment-expiry-row">
+                        <input
+                          value={cardExpiryDraft}
+                          onChange={e => {
+                            const digits = stripNonDigits(e.target.value).slice(0, 4);
+                            setCardExpiryDraft(
+                              digits.length >= 3
+                                ? `${digits.slice(0, 2)}/${digits.slice(2)}`
+                                : digits
+                            );
+                          }}
+                          placeholder="MM/YY"
+                          aria-label="Expiration date (MM/YY)"
+                          inputMode="numeric"
+                          autoComplete="cc-exp"
+                          maxLength={5}
+                          required
+                        />
+                        <span className="payment-no-cvc-note">
+                          CVC not stored · $0 no purchase
+                        </span>
+                      </div>
+                      {cardFormError && (
+                        <div className="mcp-error">{cardFormError}</div>
+                      )}
+                      <div className="payment-form-actions">
+                        <button
+                          type="submit"
+                          className="payment-save-btn"
+                          disabled={addPaymentMethodMutation.isPending}
+                        >
+                          {addPaymentMethodMutation.isPending
+                            ? "Saving…"
+                            : "Save as main card (No charge)"}
+                        </button>
+                        {stripeConfigured && (
+                          <button
+                            type="button"
+                            className="tiny-action payment-stripe-setup-btn"
+                            onClick={() => void handleStartStripeCardSetup()}
+                            disabled={stripeSetupLoading}
+                          >
+                            <CreditCard size={12} />
+                            {stripeSetupLoading
+                              ? "Opening Stripe…"
+                              : "Verify via Stripe ($0)"}
+                          </button>
+                        )}
+                      </div>
+                    </form>
+                  )}
+
+                  <div className="lexed-list-stack">
+                    {paymentMethodsQuery.isLoading ? (
+                      <div className="lexed-empty-line">Loading saved cards…</div>
+                    ) : savedPaymentMethods.length === 0 ? (
+                      <div className="lexed-empty-line">
+                        No payment cards saved yet. Your card is saved automatically after subscription checkout or when you add one above.
+                      </div>
+                    ) : (
+                      savedPaymentMethods.map(card => {
+                        const showGreenCheck = shouldShowPaymentMethodCheck(card);
+                        const expired = isCardExpired(card.expMonth, card.expYear);
+                        const paused = card.status !== "active";
+                        const busy =
+                          setMainPaymentMethodMutation.isPending ||
+                          setPaymentMethodStatusMutation.isPending ||
+                          deletePaymentMethodMutation.isPending;
+                        return (
+                          <div
+                            key={card.id}
+                            className={`lexed-list-item payment-card-row ${card.isDefault ? "is-main" : ""} ${!showGreenCheck ? "is-unavailable" : ""}`}
+                          >
+                            <div className="lexed-item-main">
+                              <div className="lexed-item-title-row">
+                                <CreditCard size={14} className="payment-card-icon" />
+                                <strong>
+                                  {formatCardBrandLabel(card.brand)} •••• {card.last4}
+                                </strong>
+                                {card.isDefault && (
+                                  <span className="payment-main-tag">Main</span>
+                                )}
+                                {showGreenCheck ? (
+                                  <span
+                                    className="payment-check-badge"
+                                    title={
+                                      card.isDefault
+                                        ? "Active main payment method"
+                                        : "Active usable card"
+                                    }
+                                    aria-label="Active usable card"
+                                  >
+                                    <CheckCircle2 size={13} />
+                                    <span>{card.isDefault ? "Active · Main" : "Active"}</span>
+                                  </span>
+                                ) : (
+                                  <span className="payment-warn-badge">
+                                    {expired ? "Expired" : "Paused"}
+                                  </span>
+                                )}
+                              </div>
+                              <small className="lexed-meta-line">
+                                {card.holderName} · Exp{" "}
+                                {formatExpiryDisplay(card.expMonth, card.expYear)} ·{" "}
+                                {card.source === "stripe_subscription"
+                                  ? "Saved from subscription"
+                                  : card.source === "stripe_setup"
+                                    ? "Verified via Stripe ($0)"
+                                    : "Saved without CVC"}
+                              </small>
+                            </div>
+
+                            <div className="lexed-item-controls">
+                              {!card.isDefault && !expired && (
+                                <button
+                                  type="button"
+                                  className="tiny-action"
+                                  disabled={busy}
+                                  onClick={() => void handleSetMainCard(card)}
+                                >
+                                  Set main
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="lexed-icon-btn"
+                                title={paused ? "Activate card" : "Pause card"}
+                                aria-label={
+                                  paused
+                                    ? `Activate ${formatCardBrandLabel(card.brand)} ending in ${card.last4}`
+                                    : `Pause ${formatCardBrandLabel(card.brand)} ending in ${card.last4}`
+                                }
+                                disabled={busy}
+                                onClick={() => void handleToggleCardStatus(card)}
+                              >
+                                {paused ? <PlayCircle size={13} /> : <PauseCircle size={13} />}
+                              </button>
+                              <button
+                                type="button"
+                                className="lexed-icon-btn danger"
+                                title="Remove card"
+                                aria-label={`Remove ${formatCardBrandLabel(card.brand)} ending in ${card.last4}`}
+                                disabled={busy}
+                                onClick={() => void handleDeleteCard(card)}
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+
             <div className="lexed-settings-footer-note">
               <ShieldCheck size={16} />
               <span className="flex-1">
-                Credentials, voice engine keys, and billing state remain strictly server-side.
+                CVC numbers are never stored. Credentials, voice engine keys, and billing state remain strictly server-side.
               </span>
             </div>
 

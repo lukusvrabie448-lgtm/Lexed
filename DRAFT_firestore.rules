@@ -32,7 +32,7 @@ service cloud.firestore {
     }
 
     function isValidId(id) {
-      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_:\\-]+$');
     }
 
     function isAdmin() {
@@ -80,6 +80,105 @@ service cloud.firestore {
         && data.email.size() >= 3
         && data.email.size() <= 254
         && data.role in ['member', 'admin']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPreferences(data) {
+      return data.keys().hasAll([
+        'uid',
+        'enableCustomization',
+        'baseStyle',
+        'customInstructionsText',
+        'nickname',
+        'aboutYou',
+        'instructionsEnabled',
+        'memoryEnabled',
+        'voiceProvider',
+        'voiceId',
+        'voiceTone',
+        'voiceStyle',
+        'activityEnabled',
+        'autoDeleteMonths',
+        'defaultModel',
+        'defaultThinkingTier',
+        'createdAt',
+        'updatedAt'
+      ])
+        && data.keys().hasOnly([
+          'uid',
+          'enableCustomization',
+          'baseStyle',
+          'customInstructionsText',
+          'nickname',
+          'aboutYou',
+          'instructionsEnabled',
+          'memoryEnabled',
+          'voiceProvider',
+          'voiceId',
+          'voiceTone',
+          'voiceStyle',
+          'activityEnabled',
+          'autoDeleteMonths',
+          'defaultModel',
+          'defaultThinkingTier',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.enableCustomization is bool
+        && data.baseStyle in ['Default', 'Listener', 'Robot', 'Nerd', 'Cynic']
+        && data.customInstructionsText is string
+        && data.customInstructionsText.size() <= 2000
+        && data.nickname is string
+        && data.nickname.size() <= 80
+        && data.aboutYou is string
+        && data.aboutYou.size() <= 1200
+        && data.instructionsEnabled is bool
+        && data.memoryEnabled is bool
+        && data.voiceProvider in ['auto', 'groq', 'tavus', 'google']
+        && data.voiceId is string
+        && data.voiceId.size() >= 1
+        && data.voiceId.size() <= 80
+        && data.voiceTone is string
+        && data.voiceTone.size() >= 1
+        && data.voiceTone.size() <= 40
+        && data.voiceStyle is string
+        && data.voiceStyle.size() >= 1
+        && data.voiceStyle.size() <= 40
+        && data.activityEnabled is bool
+        && (data.autoDeleteMonths == null || (data.autoDeleteMonths is int && data.autoDeleteMonths in [3, 18, 36]))
+        && isAllowedModel(data.defaultModel)
+        && isAllowedTier(data.defaultThinkingTier)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserMemory(data) {
+      return data.keys().hasAll(['ownerId', 'content', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'content', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.content is string
+        && data.content.size() >= 2
+        && data.content.size() <= 500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserInstructionRule(data) {
+      return data.keys().hasAll(['ownerId', 'title', 'rule', 'enabled', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'rule', 'enabled', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 80
+        && data.rule is string
+        && data.rule.size() >= 2
+        && data.rule.size() <= 1200
+        && data.enabled is bool
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -164,6 +263,42 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidSavedPaymentMethod(data) {
+      return data.keys().hasAll([
+        'ownerId', 'brand', 'last4', 'expMonth', 'expYear',
+        'holderName', 'isDefault', 'status', 'source', 'stripePaymentMethodId',
+        'createdAt', 'updatedAt'
+      ])
+        && data.keys().hasOnly([
+          'ownerId', 'brand', 'last4', 'expMonth', 'expYear',
+          'holderName', 'isDefault', 'status', 'source', 'stripePaymentMethodId',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.brand in ['visa', 'mastercard', 'amex', 'discover', 'diners', 'jcb', 'unionpay', 'card']
+        && data.last4 is string
+        && data.last4.size() == 4
+        && data.last4.matches('^[0-9]{4}$')
+        && data.expMonth is int
+        && data.expMonth >= 1
+        && data.expMonth <= 12
+        && data.expYear is int
+        && data.expYear >= 2020
+        && data.expYear <= 2100
+        && data.holderName is string
+        && data.holderName.size() >= 1
+        && data.holderName.size() <= 100
+        && data.isDefault is bool
+        && data.status in ['active', 'inactive']
+        && data.source in ['manual', 'stripe_setup', 'stripe_subscription']
+        && data.stripePaymentMethodId is string
+        && data.stripePaymentMethodId.size() <= 128
+        && data.stripePaymentMethodId.matches('^(|pm_[a-zA-Z0-9_]+)$')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // --- Admin Registry (Read-only for self, locked against client writes) ---
     match /admins/{adminId} {
       allow get: if isValidId(adminId) && isOwner(adminId);
@@ -221,6 +356,107 @@ service cloud.firestore {
         allow delete: if false;
       }
 
+      // --- Durable User Preferences (/users/{userId}/preferences/settings) ---
+      match /preferences/{docId} {
+        allow get: if isValidId(userId) && docId == 'settings' && (isOwner(userId) || isAdmin());
+        allow list: if false;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && docId == 'settings'
+          && isValidUserPreferences(incoming())
+          && incoming().uid == userId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && docId == 'settings'
+          && isValidUserPreferences(incoming())
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'enableCustomization',
+            'baseStyle',
+            'customInstructionsText',
+            'nickname',
+            'aboutYou',
+            'instructionsEnabled',
+            'memoryEnabled',
+            'voiceProvider',
+            'voiceId',
+            'voiceTone',
+            'voiceStyle',
+            'activityEnabled',
+            'autoDeleteMonths',
+            'defaultModel',
+            'defaultThinkingTier',
+            'updatedAt'
+          ]);
+
+        allow delete: if false;
+      }
+
+      // --- Persistent User Memories ---
+      match /memories/{memoryId} {
+        allow get: if isValidId(userId) && isValidId(memoryId) && (isOwner(userId) || isAdmin());
+        allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(memoryId)
+          && isValidUserMemory(incoming())
+          && incoming().ownerId == userId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(memoryId)
+          && isValidUserMemory(incoming())
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['content', 'updatedAt']);
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(memoryId)
+          && existing().ownerId == request.auth.uid;
+      }
+
+      // --- Custom Named Instruction Rules ---
+      match /instructions/{ruleId} {
+        allow get: if isValidId(userId) && isValidId(ruleId) && (isOwner(userId) || isAdmin());
+        allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(ruleId)
+          && isValidUserInstructionRule(incoming())
+          && incoming().ownerId == userId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(ruleId)
+          && isValidUserInstructionRule(incoming())
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'rule', 'enabled', 'updatedAt']);
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(ruleId)
+          && existing().ownerId == request.auth.uid;
+      }
+
       // --- Credits Wallet (/users/{userId}/credits/account) ---
       match /credits/{docId} {
         allow get: if isValidId(userId) && docId == 'account' && (isOwner(userId) || isAdmin());
@@ -273,6 +509,40 @@ service cloud.firestore {
           && getAfter(/databases/$(database)/documents/users/$(userId)/credits/account).data.updatedAt == request.time;
 
         allow update, delete: if false;
+      }
+
+      // --- Saved Payment Methods (Strict No-CVC / Last4-only) ---
+      match /paymentMethods/{methodId} {
+        allow get: if isValidId(userId) && isValidId(methodId) && (isOwner(userId) || isAdmin());
+        allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(methodId)
+          && isValidSavedPaymentMethod(incoming())
+          && incoming().ownerId == userId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(methodId)
+          && isValidSavedPaymentMethod(incoming())
+          && incoming().ownerId == existing().ownerId
+          && incoming().brand == existing().brand
+          && incoming().last4 == existing().last4
+          && incoming().source == existing().source
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'holderName', 'expMonth', 'expYear', 'isDefault', 'status', 'stripePaymentMethodId', 'updatedAt'
+          ]);
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(methodId)
+          && existing().ownerId == request.auth.uid;
       }
 
       // --- Workspace Threads ---

@@ -11,8 +11,8 @@ import {
   isEmbeddedPreviewFrame,
   sendPasswordReset,
   signInWithEmailPassword,
-  signInWithGooglePopup,
   signUpWithEmailPassword,
+  startDirectGoogleOAuth,
   type AuthUiErrorDetail,
   type OAuthProviderName,
 } from "@/lib/firebase";
@@ -58,6 +58,15 @@ export function LexedLoginScreen({
   const [passwordInput, setPasswordInput] = useState("");
   const [resetSentTo, setResetSentTo] = useState<string | null>(null);
   const [resetCompletedNotice, setResetCompletedNotice] = useState(false);
+  const [resetCooldown, setResetCooldown] = useState(0);
+
+  useEffect(() => {
+    if (resetCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setResetCooldown(prev => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [resetCooldown > 0]);
 
   const onSuccessRef = useRef(onSuccess);
   onSuccessRef.current = onSuccess;
@@ -95,13 +104,99 @@ export function LexedLoginScreen({
     }
   }, []);
 
-  const verifyComposioConnectivity = () => {
-    void fetch("/api/trpc/lexed.composio.testKey", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({}),
-    }).catch(() => null);
-  };
+  useEffect(() => {
+    if (loadingProvider !== "google") return;
+    let cancelled = false;
+
+    const checkSessionCompleted = async () => {
+      if (cancelled) return;
+      try {
+        const res = await fetch("/api/trpc/auth.me", {
+          credentials: "include",
+          cache: "no-store",
+        });
+        if (!res.ok) return;
+        const json = (await res.json().catch(() => null)) as {
+          result?: {
+            data?: {
+              json?: { openId?: string } | null;
+              openId?: string;
+            } | null;
+          };
+        } | null;
+        const openId =
+          json?.result?.data?.json?.openId ?? json?.result?.data?.openId;
+        if (openId) {
+          setLoadingProvider(null);
+          toast.success("Signed in to Lexed.");
+          onSuccessRef.current?.();
+        }
+      } catch {
+        // Ignore transient network errors
+      }
+    };
+
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === "hidden") return;
+      void checkSessionCompleted();
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === "lexed:auth_sync_ts") {
+        void checkSessionCompleted();
+      }
+    };
+    let channel: BroadcastChannel | null = null;
+    try {
+      if ("BroadcastChannel" in window) {
+        channel = new BroadcastChannel("lexed_auth_sync");
+        channel.onmessage = () => {
+          void checkSessionCompleted();
+        };
+      }
+    } catch {
+      channel = null;
+    }
+
+    const pollTimer = window.setInterval(() => {
+      void checkSessionCompleted();
+    }, 800);
+
+    const fallbackResetTimer = window.setTimeout(() => {
+      if (!cancelled) {
+        setLoadingProvider(prev => {
+          if (prev !== "google") return prev;
+          setErrorDetail({
+            provider: "google",
+            code: "oauth/timeout",
+            origin: typeof window !== "undefined" ? window.location.origin : "",
+            isFramed: isEmbeddedPreviewFrame(),
+            needsNewTab: isEmbeddedPreviewFrame(),
+            message:
+              "Google sign-in did not complete in time. If you cancelled or closed the Google tab, try again.",
+          });
+          return null;
+        });
+      }
+    }, 30000);
+
+    window.addEventListener("focus", onFocusOrVisible);
+    document.addEventListener("visibilitychange", onFocusOrVisible);
+    window.addEventListener("storage", onStorage);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(pollTimer);
+      window.clearTimeout(fallbackResetTimer);
+      window.removeEventListener("focus", onFocusOrVisible);
+      document.removeEventListener("visibilitychange", onFocusOrVisible);
+      window.removeEventListener("storage", onStorage);
+      try {
+        channel?.close();
+      } catch {
+        // Ignore close error
+      }
+    };
+  }, [loadingProvider]);
 
   const handleGoogleClick = async () => {
     if (loadingProvider) return;
@@ -109,21 +204,26 @@ export function LexedLoginScreen({
     setLoadingProvider("google");
 
     try {
-      await signInWithGooglePopup();
-      toast.success("Signed in to Lexed.");
-      verifyComposioConnectivity();
-      onSuccessRef.current?.();
-    } catch (err) {
-      const code = String((err as { code?: string } | null)?.code || "");
-      if (
-        code === "auth/popup-closed-by-user" ||
-        code === "auth/cancelled-popup-request"
-      ) {
-        return;
+      const returnPath =
+        typeof window !== "undefined" && window.location.pathname !== "/login"
+          ? `${window.location.pathname}${window.location.search}`
+          : "/";
+      const outcome = await startDirectGoogleOAuth(returnPath);
+      if (!outcome.redirected && outcome.detail) {
+        setErrorDetail(outcome.detail);
+        setLoadingProvider(null);
       }
-      const detail = describeFirebaseAuthError(err, "google");
-      setErrorDetail(detail);
-    } finally {
+    } catch (err) {
+      setErrorDetail({
+        provider: "google",
+        code: "oauth/google-init-failed",
+        origin: typeof window !== "undefined" ? window.location.origin : "",
+        isFramed: isEmbeddedPreviewFrame(),
+        message:
+          err instanceof Error
+            ? err.message
+            : "Could not start Google OAuth sign-in.",
+      });
       setLoadingProvider(null);
     }
   };
@@ -152,18 +252,17 @@ export function LexedLoginScreen({
 
     try {
       if (mode === "reset") {
-        await sendPasswordReset(validation.email);
-        setResetSentTo(validation.email);
-        toast.success("Password reset link sent.");
+        const res = await sendPasswordReset(validation.email);
+        setResetSentTo(res.message || validation.email);
+        setResetCooldown(res.cooldownSeconds || 60);
+        toast.success("Password reset request received.");
       } else if (mode === "register") {
         await signUpWithEmailPassword(validation.email, passwordInput);
         toast.success("Account created.");
-        verifyComposioConnectivity();
         onSuccessRef.current?.();
       } else {
         await signInWithEmailPassword(validation.email, passwordInput);
         toast.success("Signed in to Lexed.");
-        verifyComposioConnectivity();
         onSuccessRef.current?.();
       }
     } catch (err) {
@@ -242,6 +341,18 @@ export function LexedLoginScreen({
                 <span>Signing in with Google…</span>
               </span>
             </div>
+            <button
+              type="button"
+              className="lexed-text-link"
+              onClick={() => {
+                setLoadingProvider(null);
+                setErrorDetail(null);
+              }}
+              aria-label="Cancel Google sign in"
+              style={{ marginRight: 6, fontSize: 12 }}
+            >
+              Cancel
+            </button>
             <Loader2 size={16} className="spin" />
           </div>
         )}
@@ -286,9 +397,7 @@ export function LexedLoginScreen({
           {mode === "reset" && resetSentTo ? (
             <div className="lexed-reset-sent-notice" role="status">
               <CheckCircle2 size={15} />
-              <span>
-                Reset link sent to <strong>{resetSentTo}</strong>. Check your inbox and follow the link to reset and return here.
-              </span>
+              <span>{resetSentTo}</span>
             </div>
           ) : (
             <button
@@ -367,12 +476,16 @@ export function LexedLoginScreen({
               <button
                 type="button"
                 className="lexed-text-link"
+                disabled={resetCooldown > 0}
                 onClick={() => {
+                  if (resetCooldown > 0) return;
                   setResetSentTo(null);
                   setErrorDetail(null);
                 }}
               >
-                Send another link
+                {resetCooldown > 0
+                  ? `Resend in ${resetCooldown}s`
+                  : "Send another link"}
               </button>
             )}
             <button
@@ -418,6 +531,18 @@ export function LexedLoginScreen({
                 <ArrowUp size={13} className="arrow-up" />
               </a>
             )}
+          </div>
+        )}
+
+        {onClose && (
+          <div className="lexed-auth-switch-row" style={{ marginTop: 12 }}>
+            <button
+              type="button"
+              className="lexed-text-link"
+              onClick={onClose}
+            >
+              Continue as guest / Return to chat
+            </button>
           </div>
         )}
       </div>

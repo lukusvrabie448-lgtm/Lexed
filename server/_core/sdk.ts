@@ -1,9 +1,10 @@
 import { COOKIE_NAME, ONE_YEAR_MS } from "@shared/const";
 import { ForbiddenError } from "@shared/_core/errors";
-import type { Request } from "express";
+import type { Request, Response } from "express";
 import { SignJWT, createRemoteJWKSet, jwtVerify } from "jose";
 import type { User } from "../../drizzle/schema";
 import * as db from "../db";
+import { resolveOrIssueGuestKey } from "../guest-session";
 import { ENV } from "./env";
 import { mapFirebaseSignInProvider, type SupportedOAuthMethod } from "./oauthHelpers";
 import { isOwnerEmail } from "./owner";
@@ -13,6 +14,8 @@ const FIREBASE_JWKS_URL = new URL(
 );
 const firebaseJwks = createRemoteJWKSet(FIREBASE_JWKS_URL);
 
+const LAST_SIGNIN_TOUCH_INTERVAL_MS = 5 * 60 * 1000;
+
 const isNonEmptyString = (value: unknown): value is string =>
   typeof value === "string" && value.length > 0;
 
@@ -20,6 +23,10 @@ export type SessionPayload = {
   openId: string;
   appId: string;
   name: string;
+  email?: string | null;
+  role?: "user" | "admin";
+  loginMethod?: string | null;
+  tokenVersion?: number;
 };
 
 export type VerifiedFirebaseIdentity = {
@@ -74,9 +81,11 @@ class SDKServer {
       const firebaseClaim = payload.firebase as
         | { sign_in_provider?: string }
         | undefined;
-      const loginMethod = mapFirebaseSignInProvider(
-        firebaseClaim?.sign_in_provider
-      );
+      const loginMethod =
+        firebaseClaim?.sign_in_provider === "custom" &&
+        payload.authMethod === "google_oauth_direct"
+          ? "google"
+          : mapFirebaseSignInProvider(firebaseClaim?.sign_in_provider);
       return { uid, email, emailVerified, name, loginMethod };
     } catch (error) {
       console.warn(
@@ -89,13 +98,24 @@ class SDKServer {
 
   async createSessionToken(
     openId: string,
-    options: { expiresInMs?: number; name?: string } = {}
+    options: {
+      expiresInMs?: number;
+      name?: string;
+      email?: string | null;
+      role?: "user" | "admin";
+      loginMethod?: string | null;
+      tokenVersion?: number;
+    } = {}
   ): Promise<string> {
     return this.signSession(
       {
         openId,
         appId: ENV.appId,
         name: options.name || "",
+        email: options.email ?? null,
+        role: options.role,
+        loginMethod: options.loginMethod ?? null,
+        tokenVersion: options.tokenVersion,
       },
       options
     );
@@ -114,6 +134,12 @@ class SDKServer {
       openId: payload.openId,
       appId: payload.appId,
       name: payload.name,
+      ...(payload.email ? { email: payload.email } : {}),
+      ...(payload.role ? { role: payload.role } : {}),
+      ...(payload.loginMethod ? { loginMethod: payload.loginMethod } : {}),
+      ...(typeof payload.tokenVersion === "number"
+        ? { tokenVersion: payload.tokenVersion }
+        : {}),
     })
       .setProtectedHeader({ alg: "HS256", typ: "JWT" })
       .setIssuedAt(Math.floor(issuedAt / 1000))
@@ -123,14 +149,15 @@ class SDKServer {
 
   async verifySession(
     cookieValue: string | undefined | null
-  ): Promise<{ openId: string; appId: string; name: string } | null> {
+  ): Promise<SessionPayload | null> {
     if (!cookieValue) return null;
     try {
       const secretKey = this.getSessionSecret();
       const { payload } = await jwtVerify(cookieValue, secretKey, {
         algorithms: ["HS256"],
       });
-      const { openId, appId, name } = payload as Record<string, unknown>;
+      const { openId, appId, name, email, role, loginMethod, tokenVersion } =
+        payload as Record<string, unknown>;
       if (
         !isNonEmptyString(openId) ||
         !isNonEmptyString(appId) ||
@@ -139,7 +166,18 @@ class SDKServer {
       ) {
         return null;
       }
-      return { openId, appId, name };
+      return {
+        openId,
+        appId,
+        name,
+        email: typeof email === "string" ? email : null,
+        role: role === "admin" ? "admin" : role === "user" ? "user" : undefined,
+        loginMethod: typeof loginMethod === "string" ? loginMethod : null,
+        tokenVersion:
+          typeof tokenVersion === "number" && Number.isInteger(tokenVersion)
+            ? tokenVersion
+            : 1,
+      };
     } catch {
       return null;
     }
@@ -155,24 +193,48 @@ class SDKServer {
     if (bearerToken) {
       const firebaseIdentity = await this.verifyFirebaseIdToken(bearerToken);
       if (firebaseIdentity) {
-        const signedInAt = new Date();
-        await db.upsertUser({
-          openId: firebaseIdentity.uid,
-          name:
-            firebaseIdentity.name ||
-            firebaseIdentity.email?.split("@")[0] ||
-            "Lexed User",
-          email: firebaseIdentity.email,
-          loginMethod: firebaseIdentity.loginMethod,
-          role:
-            firebaseIdentity.emailVerified &&
-            isOwnerEmail(firebaseIdentity.email)
-              ? "admin"
-              : undefined,
-          lastSignedIn: signedInAt,
-        });
-        const synced = await db.getUserByOpenId(firebaseIdentity.uid);
-        if (synced) return synced;
+        const existing = await db.getUserByOpenId(firebaseIdentity.uid);
+        const resolvedName =
+          firebaseIdentity.name ||
+          firebaseIdentity.email?.split("@")[0] ||
+          "Lexed User";
+        const resolvedRole: "admin" | "user" | undefined =
+          firebaseIdentity.emailVerified && isOwnerEmail(firebaseIdentity.email)
+            ? "admin"
+            : undefined;
+        const staleLastSignIn =
+          !existing ||
+          Date.now() - existing.lastSignedIn.getTime() >
+            LAST_SIGNIN_TOUCH_INTERVAL_MS;
+        const changedProfile =
+          !existing ||
+          existing.name !== resolvedName ||
+          existing.email !== firebaseIdentity.email ||
+          (resolvedRole && existing.role !== resolvedRole);
+
+        if (staleLastSignIn || changedProfile) {
+          await db.upsertUser({
+            openId: firebaseIdentity.uid,
+            name: resolvedName,
+            email: firebaseIdentity.email,
+            loginMethod: firebaseIdentity.loginMethod,
+            role: resolvedRole,
+            lastSignedIn: new Date(),
+          });
+        }
+
+        const synced =
+          changedProfile || !existing
+            ? await db.getUserByOpenId(firebaseIdentity.uid)
+            : existing;
+        if (synced) {
+          void db.tryRestoreSealedVaultOnce(
+            synced.id,
+            firebaseIdentity.uid,
+            bearerToken
+          );
+          return synced;
+        }
       }
     }
 
@@ -183,21 +245,58 @@ class SDKServer {
       throw ForbiddenError("Invalid session or Firebase ID token");
     }
 
-    const user = await db.getUserByOpenId(session.openId);
+    let user = await db.getUserByOpenId(session.openId);
     if (!user) {
-      throw ForbiddenError("User not found");
+      // Auto-recreate missing DB record from verified session JWT so website updates never log users out.
+      const fallbackRole: "admin" | "user" =
+        session.role === "admin" || isOwnerEmail(session.email ?? null)
+          ? "admin"
+          : "user";
+      await db.upsertUser({
+        openId: session.openId,
+        name:
+          session.name ||
+          session.email?.split("@")[0] ||
+          "Lexed User",
+        email: session.email ?? null,
+        loginMethod: session.loginMethod ?? "google",
+        role: fallbackRole,
+        lastSignedIn: new Date(),
+      });
+      user = await db.getUserByOpenId(session.openId);
+      if (!user) {
+        throw ForbiddenError("User not found");
+      }
+      return user;
     }
 
-    await db.upsertUser({
-      openId: user.openId,
-      lastSignedIn: new Date(),
-    });
+    const currentTokenVersion = user.tokenVersion ?? 1;
+    const sessionTokenVersion = session.tokenVersion ?? 1;
+    if (sessionTokenVersion < currentTokenVersion) {
+      throw ForbiddenError("Session revoked after password change");
+    }
+
+    if (
+      Date.now() - user.lastSignedIn.getTime() >
+      LAST_SIGNIN_TOUCH_INTERVAL_MS
+    ) {
+      await db.upsertUser({
+        openId: user.openId,
+        lastSignedIn: new Date(),
+      });
+    }
 
     return user;
   }
 
-  async getOrCreateGuestUser(): Promise<AuthenticatedUser> {
-    const guestOpenId = "guest:workspace";
+  async getOrCreateGuestUser(
+    req?: Request,
+    res?: Response
+  ): Promise<AuthenticatedUser> {
+    const guestKey = req
+      ? await resolveOrIssueGuestKey(req, res, { issueCookie: Boolean(res) })
+      : "workspace";
+    const guestOpenId = `guest:${guestKey}`;
     const existing = await db.getUserByOpenId(guestOpenId);
     if (existing) {
       return existing;
@@ -217,12 +316,12 @@ class SDKServer {
     return created;
   }
 
-  async resolveActor(req: Request): Promise<AuthenticatedUser> {
+  async resolveActor(req: Request, res?: Response): Promise<AuthenticatedUser> {
     const authenticated = await this.authenticateRequest(req).catch(() => null);
     if (authenticated) {
       return authenticated;
     }
-    return this.getOrCreateGuestUser();
+    return this.getOrCreateGuestUser(req, res);
   }
 }
 

@@ -16,6 +16,14 @@ import {
   sanitizeReturnToPath,
 } from "./oauthHelpers";
 import { isOwnerEmail } from "./owner";
+import {
+  getDirectGoogleOAuthCredentials,
+  registerDirectGoogleAuthRoutes,
+  resolveDirectGoogleOAuthCredentials,
+} from "./googleDirectAuth";
+import { registerEmailAuthRoutes } from "./emailAuth";
+import { getMailProviderName, isMailerConfigured } from "./mailer";
+import { getEmailRuntimeConfig } from "../email/config";
 import { sdk } from "./sdk";
 
 const APPLE_JWKS = createRemoteJWKSet(
@@ -29,10 +37,7 @@ function getGoogleOAuthCredentials(): {
   clientId: string;
   clientSecret: string;
 } {
-  return {
-    clientId: cleanOAuthCredential(process.env.GOOGLE_CLIENT_ID),
-    clientSecret: cleanOAuthCredential(process.env.GOOGLE_CLIENT_SECRET),
-  };
+  return getDirectGoogleOAuthCredentials();
 }
 
 function hasGoogleDirectOAuth(): boolean {
@@ -213,17 +218,22 @@ async function completeGoogleCodeExchange(params: {
   const displayName = name || email?.split("@")[0] || "Google User";
   const openId = `google:${sub}`;
 
+  const role: "admin" | "user" =
+    emailVerified && isOwnerEmail(email) ? "admin" : "user";
   await db.upsertUser({
     openId,
     name: displayName,
     email,
     loginMethod: "google",
-    role: emailVerified && isOwnerEmail(email) ? "admin" : "user",
+    role,
     lastSignedIn: new Date(),
   });
 
   const sessionToken = await sdk.createSessionToken(openId, {
     name: displayName,
+    email,
+    role,
+    loginMethod: "google",
     expiresInMs: ONE_YEAR_MS,
   });
   const cookieOptions = getSessionCookieOptions(params.req);
@@ -236,18 +246,32 @@ async function completeGoogleCodeExchange(params: {
 }
 
 export function registerOAuthRoutes(app: Express) {
+  registerDirectGoogleAuthRoutes(app);
+  registerEmailAuthRoutes(app);
+
   app.get("/api/auth/providers", (req: Request, res: Response) => {
     const baseUrl = requestBaseUrl(req);
     const authDomain = firebaseConfig.authDomain || `${ENV.firebaseProjectId}.firebaseapp.com`;
-    const { clientId } = getGoogleOAuthCredentials();
+    const resolution = resolveDirectGoogleOAuthCredentials();
+    const emailCfg = getEmailRuntimeConfig();
     res.json({
       google: "oauth",
-      googleConfigured: hasGoogleDirectOAuth(),
-      googleClientId: clientId || null,
+      googleConfigured: Boolean(resolution.clientId && resolution.clientSecret),
+      googleClientId: resolution.clientId || null,
+      googleCredentialSource: resolution.source,
+      googleConfigNote: resolution.configError,
+      emailPassword: true,
+      passwordResetEmailConfigured: isMailerConfigured(),
+      passwordResetProvider: getMailProviderName(),
+      emailProviderMode: emailCfg.mode,
+      emailEffectiveMode: emailCfg.effectiveMode,
+      passwordResetCooldownSeconds: 60,
+      turnstileEnabled: Boolean(emailCfg.turnstileSecretKey),
       microsoft: hasMicrosoftDirectOAuth() ? "oauth" : "firebase",
       apple: hasAppleDirectOAuth() ? "oauth" : "firebase",
       callbacks: {
-        google: `${baseUrl}/api/auth/google/callback`,
+        google: `${baseUrl}/auth/callback`,
+        legacyGoogle: `${baseUrl}/api/auth/google/callback`,
         microsoft: `${baseUrl}/api/auth/microsoft/callback`,
         apple: `${baseUrl}/api/auth/apple/callback`,
         firebaseHandler: `https://${authDomain}/__/auth/handler`,
@@ -434,23 +458,30 @@ export function registerOAuthRoutes(app: Express) {
 
     const displayName =
       identity.name || identity.email?.split("@")[0] || "Lexed User";
+    const role: "admin" | "user" =
+      identity.emailVerified && isOwnerEmail(identity.email) ? "admin" : "user";
     await db.upsertUser({
       openId: identity.uid,
       name: displayName,
       email: identity.email,
       loginMethod: identity.loginMethod,
-      role:
-        identity.emailVerified && isOwnerEmail(identity.email)
-          ? "admin"
-          : "user",
+      role,
       lastSignedIn: new Date(),
     });
 
-    const user = await db.getUserByOpenId(identity.uid);
-    const sessionToken = await sdk.createSessionToken(identity.uid, {
-      name: displayName,
-      expiresInMs: ONE_YEAR_MS,
-    });
+    const [user, sessionToken] = await Promise.all([
+      db.getUserByOpenId(identity.uid),
+      sdk.createSessionToken(identity.uid, {
+        name: displayName,
+        email: identity.email,
+        role,
+        loginMethod: identity.loginMethod,
+        expiresInMs: ONE_YEAR_MS,
+      }),
+    ]);
+    if (user) {
+      void db.tryRestoreSealedVaultOnce(user.id, identity.uid, idToken);
+    }
 
     const cookieOptions = getSessionCookieOptions(req);
     res.cookie(COOKIE_NAME, sessionToken, {

@@ -4,11 +4,13 @@ import {
   BarChart3,
   Bot,
   BrainCircuit,
+  Camera,
   Captions,
   Check,
   ChevronDown,
   CircleHelp,
   Code2,
+  Coins,
   Command,
   Crown,
   Download,
@@ -29,6 +31,7 @@ import {
   MessageSquare,
   Mic,
   MicOff,
+  MonitorUp,
   MoreHorizontal,
   Paperclip,
   PanelLeft,
@@ -36,6 +39,7 @@ import {
   Play,
   Plus,
   Puzzle,
+  RefreshCw,
   Search,
   Send,
   Settings2,
@@ -71,8 +75,35 @@ import {
 } from "@shared/chatFeatureLock";
 import type { MotionVideoPlan } from "@shared/motionVideo";
 import { renderMotionVideoBlob } from "@/lib/motionVideoRenderer";
+import type { User as FirebaseUser } from "firebase/auth";
 import { OPEN_LOGIN_EVENT, startLogin } from "@/const";
-import { getAuthHeaders, signOutFirebase } from "@/lib/firebase";
+import {
+  AUTH_CHANGED_EVENT,
+  DEFAULT_FIRESTORE_PREFERENCES,
+  deleteFirestoreThread,
+  exchangeFirebaseSession,
+  type FirestoreInstructionRecord,
+  type FirestoreMemoryRecord,
+  type FirestoreUserPreferences,
+  getAuthHeaders,
+  listFirestoreInstructions,
+  listFirestoreMemories,
+  listFirestorePaymentMethods,
+  loadFirestorePreferences,
+  loadFirestoreSealedVault,
+  loadFirestoreThreads,
+  loadFirestoreUserProfile,
+  renameFirestoreThread,
+  saveFirestoreMemory,
+  saveFirestorePaymentMethod,
+  saveFirestorePreferences,
+  saveFirestoreSealedVault,
+  signOutFirebase,
+  subscribeToAuth,
+  syncFirestoreThreadMessages,
+  wasSessionCookieSyncedRecently,
+} from "@/lib/firebase";
+import type { SavedPaymentMethodSummary } from "@shared/paymentMethods";
 import { readSelectedFilesToAttachments } from "@/lib/fileAttachments";
 import {
   buildThinkingExplanation,
@@ -84,20 +115,69 @@ import {
 import { LexedLoginScreen } from "@/components/LexedLoginScreen";
 import { LexedCodeSwarmCard, type LexedCodeSwarmState } from "@/components/LexedCodeSwarmCard";
 import { LexedCodeDrawer } from "@/components/LexedCodeDrawer";
-import { SettingsDrawer } from "@/components/SettingsDrawer";
+import { SettingsDrawer, type SettingsTabId } from "@/components/SettingsDrawer";
 import { UpgradeProModal } from "@/components/UpgradeProModal";
-import { AgentVmPanel, type AgentVmObservation, type AgentVmStep } from "@/components/AgentVmPanel";
+import { TokenUsageModal } from "@/components/TokenUsageModal";
+import { ActionConfirmCard, type ClientPendingAction } from "@/components/ActionConfirmCard";
+import {
+  AgentVmPanel,
+  type AgentTakeoverPrompt,
+  type AgentVmCursorState,
+  type AgentVmObservation,
+  type AgentVmStep,
+} from "@/components/AgentVmPanel";
+import { ChatArtifactCard } from "@/components/ChatArtifactCard";
+import { extractChatArtifact } from "@/lib/artifacts";
+import {
+  LexedLiveVisionClient,
+  type LiveVisionSourceKind,
+} from "@/lib/liveVisionClient";
+import {
+  IntegrationIcon,
+  SUGGESTED_CONNECTIONS,
+  formatToolkitLabel,
+} from "@/components/IntegrationIcons";
+import {
+  PluginConnectModal,
+  type PluginConnectTarget,
+} from "@/components/PluginConnectModal";
 import { trpc } from "@/lib/trpc";
-import { isProFeature, isProModel } from "@shared/accessTier";
+import {
+  isProFeature,
+  isProModel,
+  isUltraFeature,
+  isUltraModel,
+} from "@shared/accessTier";
+import {
+  BUILTIN_SKILLS,
+  filterSkillSuggestions,
+  matchLeadingSkillTrigger,
+  type LexedSkill,
+} from "@shared/skills";
+import {
+  MediaStudioWorkspace,
+  type StudioReferenceImage,
+} from "@/components/MediaStudioWorkspace";
+import { LiquidGlassImageStudio } from "@/components/LiquidGlassImageStudio";
+import {
+  GALAXE_LOGO_URL,
+  buildInitialMediaPipelineSteps,
+  type ImageStylePreset,
+  type MediaAspectRatio,
+  type MediaPipelineStep,
+  type VideoFormat,
+} from "@shared/mediaStudio";
+import { getNextRotatedVoice, resolveVoiceProfile } from "@shared/voices";
+import type { UsageSnapshotMetrics } from "@shared/tokenEconomy";
 
 const MODELS = [
-  { name: "Jaer 4.5", note: "Fast everyday work", tone: "cyan", pro: false },
-  { name: "Jaer 4.8", note: "Precision coding", tone: "cyan", pro: true },
-  { name: "Maer 3.6", note: "Creative + multimodal", tone: "coral", pro: false },
-  { name: "Maer 4.3", note: "Visual long-context", tone: "coral", pro: false },
-  { name: "Nore 5.1", note: "Deep analysis", tone: "violet", pro: true },
-  { name: "Nore 5.2", note: "Multi-step reasoning", tone: "violet", pro: true },
-  { name: "Soka 5.5", note: "Flagship omni-model", tone: "gold", pro: false },
+  { name: "Jaer 4.5", note: "Fast everyday work", tone: "cyan", pro: true, ultra: false },
+  { name: "Jaer 4.8", note: "Precision coding", tone: "cyan", pro: true, ultra: false },
+  { name: "Maer 3.6", note: "Creative + multimodal", tone: "coral", pro: false, ultra: false },
+  { name: "Maer 4.3", note: "Visual long-context", tone: "coral", pro: true, ultra: false },
+  { name: "Nore 5.1", note: "Deep analysis", tone: "violet", pro: true, ultra: true },
+  { name: "Nore 5.2", note: "Multi-step reasoning", tone: "violet", pro: true, ultra: true },
+  { name: "Soka 5.5", note: "Flagship omni-model", tone: "gold", pro: false, ultra: false },
 ] as const;
 
 const THINKING = [
@@ -119,7 +199,7 @@ const TOOLS = [
   {
     id: "video",
     label: "Lexed Reel",
-    description: "Cinematic storyboard & motion video",
+    description: "Galaxe 1 storyboard, video & GIF studio",
     icon: Video,
     accent: "coral",
   },
@@ -140,7 +220,7 @@ const TOOLS = [
   {
     id: "agent",
     label: "Agent Mode",
-    description: "Autonomous multi-step web browse & extract",
+    description: "VM mouse, keyboard, web search, docs & social takeover",
     icon: BrainCircuit,
     accent: "gold",
   },
@@ -184,6 +264,8 @@ type Message = {
   durationMs?: number;
   thinkingTopic?: string;
   thinkingTrace?: string[];
+  pluginToolkit?: string;
+  pendingActions?: ClientPendingAction[];
   mediaUrl?: string;
   mediaKind?: "image" | "video";
   mediaSummary?: string;
@@ -236,7 +318,7 @@ type ResearchStage = {
 
 type AgentStepUpdate = AgentVmStep;
 type CanvasActionEvent = { type: "canvas_action"; sessionId: string; callId: string; action: "playtest" | "update"; payload: unknown };
-type CanvasBridgeMessage = { channel: string; type: string; requestId?: string; result?: unknown; keys?: string[] };
+type CanvasBridgeMessage = { channel: string; type: string; requestId?: string; result?: unknown; keys?: string[]; pointer?: AgentVmCursorState | null };
 type CanvasReadyWaiter = { resolve: () => void; reject: (error: Error) => void };
 
 const initialConversations: Conversation[] = [
@@ -263,9 +345,13 @@ const initialConversations: Conversation[] = [
 
 type ChatStreamEvent =
   | { type: "status"; text: string }
+  | { type: "thinking_plugin"; toolkit: string; label: string }
   | { type: "text"; text: string }
-  | { type: "complete"; finishReason: string; continuable: boolean }
+  | { type: "confirm_action"; action: ClientPendingAction }
+  | { type: "memory_saved"; content: string }
+  | { type: "complete"; finishReason: string; continuable: boolean; usage?: UsageSnapshotMetrics }
   | ({ type: "agent_step" } & AgentStepUpdate & { observation?: AgentVmObservation })
+  | { type: "agent_takeover"; takeover: AgentTakeoverPrompt }
   | CanvasActionEvent
   | { type: "error"; message: string };
 
@@ -530,7 +616,22 @@ const CANVAS_BRIDGE_SCRIPT = `<script>
     target.dispatchEvent(event);
   };
 
-  const dispatchClick = click => {
+  const dispatchMove = pos => {
+    if (!pos || typeof pos.x !== "number" || typeof pos.y !== "number") return;
+    const vw = Math.max(1, window.innerWidth || 480);
+    const vh = Math.max(1, window.innerHeight || 480);
+    const cx = Math.max(1, Math.min(vw - 1, pos.x * vw));
+    const cy = Math.max(1, Math.min(vh - 1, pos.y * vh));
+    const el = document.elementFromPoint(cx, cy) || document.querySelector("canvas") || document.body;
+    const opts = { clientX: cx, clientY: cy, bubbles: true, cancelable: true, composed: true, button: 0, buttons: 0 };
+    if (el) {
+      if (typeof PointerEvent === "function") el.dispatchEvent(new PointerEvent("pointermove", opts));
+      el.dispatchEvent(new MouseEvent("mousemove", opts));
+    }
+    emit({ type: "pointer_state", pointer: { x: pos.x, y: pos.y, action: "move" } });
+  };
+
+  const dispatchClick = (click, isDouble) => {
     if (!click || typeof click.x !== "number" || typeof click.y !== "number") return;
     const vw = Math.max(1, window.innerWidth || 480);
     const vh = Math.max(1, window.innerHeight || 480);
@@ -538,6 +639,7 @@ const CANVAS_BRIDGE_SCRIPT = `<script>
     const cy = Math.max(1, Math.min(vh - 1, click.y * vh));
     const el = document.elementFromPoint(cx, cy) || document.querySelector("canvas") || document.body;
     if (!el) return;
+    emit({ type: "pointer_state", pointer: { x: click.x, y: click.y, action: isDouble ? "dblclick" : "click" } });
     try { if (typeof el.focus === "function") el.focus({ preventScroll: true }); } catch (_) {}
     const opts = { clientX: cx, clientY: cy, bubbles: true, cancelable: true, composed: true, button: 0, buttons: 1 };
     if (typeof PointerEvent === "function") el.dispatchEvent(new PointerEvent("pointerdown", opts));
@@ -546,6 +648,43 @@ const CANVAS_BRIDGE_SCRIPT = `<script>
     if (typeof PointerEvent === "function") el.dispatchEvent(new PointerEvent("pointerup", upOpts));
     el.dispatchEvent(new MouseEvent("mouseup", upOpts));
     el.dispatchEvent(new MouseEvent("click", upOpts));
+    if (isDouble) {
+      el.dispatchEvent(new MouseEvent("dblclick", upOpts));
+    }
+  };
+
+  const dispatchType = text => {
+    if (typeof text !== "string" || !text.length) return;
+    let target = document.activeElement;
+    const isEditable = el => el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable);
+    if (!isEditable(target)) {
+      target = document.querySelector("input, textarea, [contenteditable='true']") || focusGameSurface();
+      try { if (target && typeof target.focus === "function") target.focus({ preventScroll: true }); } catch (_) {}
+    }
+    if (!target) return;
+    if (target.tagName === "INPUT" || target.tagName === "TEXTAREA") {
+      target.value = String(target.value || "") + text;
+      target.dispatchEvent(new Event("input", { bubbles: true }));
+      target.dispatchEvent(new Event("change", { bubbles: true }));
+    } else if (target.isContentEditable) {
+      target.textContent = String(target.textContent || "") + text;
+      target.dispatchEvent(new Event("input", { bubbles: true }));
+    } else {
+      for (const ch of text.slice(0, 64)) {
+        const desc = resolveKeyDescriptor(ch) || { key: ch, code: "Key" + ch.toUpperCase(), keyCode: ch.toUpperCase().charCodeAt(0), normalized: ch };
+        dispatchKey("keydown", desc);
+        dispatchKey("keyup", desc);
+      }
+    }
+  };
+
+  const dispatchScroll = scroll => {
+    if (!scroll) return;
+    const dx = Number(scroll.deltaX) || 0;
+    const dy = Number(scroll.deltaY) || 0;
+    try { window.scrollBy(dx, dy); } catch (_) {}
+    const target = document.elementFromPoint((window.innerWidth || 400) / 2, (window.innerHeight || 400) / 2) || document.body;
+    try { target?.dispatchEvent(new WheelEvent("wheel", { deltaX: dx, deltaY: dy, bubbles: true })); } catch (_) {}
   };
 
   const pause = async (duration, test) => {
@@ -571,12 +710,17 @@ const CANVAS_BRIDGE_SCRIPT = `<script>
     if (message.type !== "playtest" || typeof message.requestId !== "string" || !Array.isArray(message.steps)) return;
     const test = { id: message.requestId, cancelled: false, held: new Map() };
     activeTest = test;
-    for (const step of message.steps.slice(0, 12)) {
+    for (const step of message.steps.slice(0, 20)) {
       if (test.cancelled) break;
-      if (step && step.click) dispatchClick(step.click);
+      if (step && step.move) dispatchMove(step.move);
+      if (step && step.click) dispatchClick(step.click, step.action === "dblclick");
+      if (step && step.scroll) dispatchScroll(step.scroll);
+      if (step && step.text) dispatchType(step.text);
       const descriptors = Array.isArray(step && step.keys) ? step.keys.map(resolveKeyDescriptor).filter(Boolean).slice(0, 6) : [];
       const activeLabels = descriptors.map(d => d.normalized);
-      if (step && step.click) activeLabels.push("click");
+      if (step && step.click) activeLabels.push(step.action === "dblclick" ? "dblclick" : "click");
+      if (step && step.scroll) activeLabels.push("scroll");
+      if (step && step.text) activeLabels.push("type");
       emit({ type: "key_state", keys: activeLabels });
       for (const desc of descriptors) {
         if (!test.held.has(desc.normalized)) {
@@ -588,6 +732,7 @@ const CANVAS_BRIDGE_SCRIPT = `<script>
       release(test);
     }
     release(test);
+    emit({ type: "pointer_state", pointer: null });
     emit({ type: "result", requestId: test.id, result: { cancelled: test.cancelled, snapshot: snapshot() } });
     if (activeTest === test) activeTest = null;
   });
@@ -621,50 +766,83 @@ const isPlayableCanvasGame = (html: string) => {
 };
 
 const CONVERSATIONS_STORAGE_KEY = "lexed_conversations_v1";
-const ACTIVE_CONVERSATION_STORAGE_KEY = "lexed_active_conversation_v1";
 
-function loadStoredConversations(): Conversation[] {
-  if (typeof window === "undefined") return initialConversations;
+function createFreshNewChat(): Conversation {
+  return {
+    id: crypto.randomUUID(),
+    title: "New chat",
+    time: "Just now",
+    updatedAtMs: Date.now(),
+    active: true,
+    lockedFeature: null,
+    messages: [],
+  };
+}
+
+function getActorStorageKey(actorKey: string): string {
+  return `${CONVERSATIONS_STORAGE_KEY}_${actorKey}`;
+}
+
+function loadStoredConversations(actorKey = "guest_default"): Conversation[] {
+  const starter = [createFreshNewChat()];
+  if (typeof window === "undefined") return starter;
   try {
-    const raw = window.localStorage.getItem(CONVERSATIONS_STORAGE_KEY);
-    if (!raw) return initialConversations;
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed) || parsed.length === 0) return initialConversations;
+    const actorRaw = window.localStorage.getItem(getActorStorageKey(actorKey));
+    const legacyRaw =
+      actorRaw ?? window.localStorage.getItem(CONVERSATIONS_STORAGE_KEY);
+    if (!legacyRaw) return starter;
+    const parsed = JSON.parse(legacyRaw) as unknown;
+    if (!Array.isArray(parsed) || parsed.length === 0) return starter;
+    const starterIds = new Set(["launch", "systems", "story"]);
     const valid = parsed.filter(
       (item): item is Conversation =>
         Boolean(item) &&
         typeof item === "object" &&
         typeof (item as Conversation).id === "string" &&
         typeof (item as Conversation).title === "string" &&
-        Array.isArray((item as Conversation).messages)
+        Array.isArray((item as Conversation).messages) &&
+        !(starterIds.has((item as Conversation).id) && (item as Conversation).messages.length === 0)
     );
-    return valid.length > 0 ? valid : initialConversations;
+    const nonEmpty = valid.filter(c => c.messages.length > 0);
+    // Always land returning guests and signed-in users on a fresh "New chat" while keeping saved threads in sidebar.
+    return [createFreshNewChat(), ...nonEmpty];
   } catch {
-    return initialConversations;
+    return starter;
   }
 }
-
-function loadStoredActiveConversationId(conversations: Conversation[]): string {
-  if (typeof window === "undefined") return conversations[0]?.id ?? "launch";
-  try {
-    const stored = window.localStorage.getItem(ACTIVE_CONVERSATION_STORAGE_KEY);
-    if (stored && conversations.some(item => item.id === stored)) return stored;
-  } catch {
-    // Ignore storage read errors
-  }
-  return conversations[0]?.id ?? "launch";
-}
-const composioErrorMessage = (error?: { message: string } | null) =>
-  error?.message.includes("COMPOSIO_API_KEY is not configured")
-    ? "Plugin integrations are not configured on the server yet. Add the plugin key in protected runtime secrets, then reopen this panel."
-    : error?.message;
 const LEXED_EMBLEM_URL = "/assets/aistudio/1797194268391_a7ff20da.jpg";
 const serializeAttachmentsForApi = (items?: LexedAttachment[]) =>
   (items ?? []).map(({ previewUrl: _previewUrl, ...rest }) => rest);
 
 export default function Home() {
   const { data: user, isLoading: authLoading } = trpc.auth.me.useQuery();
+  const [localSignedIn, setLocalSignedIn] = useState(false);
+  const signedIn = Boolean(user || localSignedIn);
+
+  useEffect(() => {
+    if (user) {
+      setLocalSignedIn(true);
+    } else if (!authLoading) {
+      setLocalSignedIn(false);
+    }
+  }, [user, authLoading]);
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [firestorePhotoUrl, setFirestorePhotoUrl] = useState<string | null>(null);
+  const [avatarErrorUrl, setAvatarErrorUrl] = useState<string | null>(null);
+  const [cloudBundle, setCloudBundle] = useState<{
+    uid: string;
+    prefs: FirestoreUserPreferences | null;
+    instructions: FirestoreInstructionRecord[];
+    memories: FirestoreMemoryRecord[];
+    paymentMethods: SavedPaymentMethodSummary[];
+  } | null>(null);
+  const cloudThreadsLoadedUidRef = useRef<string | null>(null);
+  const cloudModelAppliedUidRef = useRef<string | null>(null);
+  const serverHydratedKeyRef = useRef<string | null>(null);
+  const syncedThreadSignaturesRef = useRef<Map<string, string>>(new Map());
   const [utilityPanel, setUtilityPanel] = useState<UtilityPanel | null>(null);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTabId>("personalization");
+  const trpcUtils = trpc.useUtils();
   const [showAdmin, setShowAdmin] = useState(false);
   const [showMcpAdd, setShowMcpAdd] = useState(false);
   const [mcpTools, setMcpTools] = useState<Record<number, Array<{ name: string; description: string }>>>({});
@@ -674,10 +852,37 @@ export default function Home() {
   const [groqModelNames, setGroqModelNames] = useState<string[]>([]);
   const [pluginSearch, setPluginSearch] = useState("");
   const snapshotQuery = trpc.lexed.snapshot.useQuery();
-  const memoriesQuery = trpc.lexed.memory.list.useQuery();
-  const userSettingsQuery = trpc.lexed.settings.get.useQuery();
+  const memoriesQuery = trpc.lexed.memory.list.useQuery(undefined, {
+    enabled: Boolean(user),
+  });
+  const userSettingsQuery = trpc.lexed.settings.get.useQuery(undefined, {
+    enabled: Boolean(user),
+  });
+  const syncFromCloudMutation = trpc.lexed.syncFromCloud.useMutation();
+  const restoreVaultMutation = trpc.lexed.vault.restore.useMutation();
+  const createSkillMutation = trpc.lexed.skills.create.useMutation({
+    onSuccess: skill => {
+      void snapshotQuery.refetch();
+      setActiveSkill(skill);
+      setSkillModalOpen(false);
+      setSkillDraft({ name: "", slug: "", description: "", instruction: "" });
+      toast.success(`Skill /${skill.slug} created.`);
+    },
+    onError: error => toast.error(error.message),
+  });
+  const deleteSkillMutation = trpc.lexed.skills.delete.useMutation({
+    onSuccess: (_res, vars) => {
+      void snapshotQuery.refetch();
+      setActiveSkill(curr => (curr?.id === vars.id ? null : curr));
+      toast.success("Custom skill removed.");
+    },
+    onError: error => toast.error(error.message),
+  });
   const updateUserSettingsMutation = trpc.lexed.settings.update.useMutation({
-    onSuccess: () => void userSettingsQuery.refetch(),
+    onSuccess: (_data, variables) => {
+      void saveFirestorePreferences(variables);
+      void userSettingsQuery.refetch();
+    },
   });
   const createPublicLinkMutation = trpc.lexed.activity.createPublicLink.useMutation();
   const adminQuery = trpc.lexed.adminOverview.useQuery(undefined, {
@@ -696,15 +901,68 @@ export default function Home() {
   });
   const [adminKeyDrafts, setAdminKeyDrafts] = useState<Record<string, string>>({});
   const providerStatusQuery = trpc.lexed.providerStatus.useQuery();
-  const toolkitQuery = trpc.lexed.composio.toolkits.useQuery(
-    { search: pluginSearch || undefined },
-    { enabled: utilityPanel === "plugins" }
-  );
-  const composioAccountsQuery = trpc.lexed.composio.accounts.useQuery(undefined, {
-    enabled: utilityPanel === "connections",
+  const [connectModalTarget, setConnectModalTarget] = useState<PluginConnectTarget | null>(null);
+  const [connectLoading, setConnectLoading] = useState(false);
+  const [connectError, setConnectError] = useState("");
+  const connectorsSummaryQuery = trpc.lexed.connectors.summary.useQuery(undefined, {
+    enabled: Boolean(user),
   });
-  const mcpListQuery = trpc.lexed.mcp.list.useQuery(undefined, { enabled: Boolean(snapshotQuery.data?.isOwner && showAdmin) });
-  const composioConnectMutation = trpc.lexed.composio.connect.useMutation();
+  const mcpListQuery = trpc.lexed.mcp.list.useQuery(undefined, {
+    enabled: Boolean(
+      user && (utilityPanel === "connections" || (snapshotQuery.data?.isOwner && showAdmin))
+    ),
+  });
+  const connectorsConnectMutation = trpc.lexed.connectors.connect.useMutation({
+    onSuccess: () => {
+      void connectorsSummaryQuery.refetch();
+    },
+  });
+  const connectorsDisconnectMutation = trpc.lexed.connectors.disconnect.useMutation({
+    onSuccess: () => {
+      void connectorsSummaryQuery.refetch();
+      toast.success("Service disconnected.");
+    },
+    onError: error => {
+      toast.error(error.message || "Could not disconnect service.");
+    },
+  });
+
+  const closePluginConnectModal = () => {
+    setConnectModalTarget(null);
+    setConnectError("");
+    setConnectLoading(false);
+  };
+
+  const startPluginConnect = (target: PluginConnectTarget) => {
+    setConnectError("");
+    setConnectLoading(false);
+    setConnectModalTarget(target);
+  };
+
+  const confirmTosConnect = async (params: {
+    slug: string;
+    acceptTerms: boolean;
+    accountHandle?: string;
+  }) => {
+    setConnectLoading(true);
+    setConnectError("");
+    try {
+      await connectorsConnectMutation.mutateAsync({
+        toolkitSlugs: [params.slug],
+        acceptTerms: params.acceptTerms,
+        accountHandle: params.accountHandle,
+      });
+      toast.success(`Connected ${formatToolkitLabel(params.slug)} using your Lexed data.`);
+    } catch (error) {
+      setConnectError(
+        error instanceof Error
+          ? error.message
+          : "Could not link service using your account data."
+      );
+    } finally {
+      setConnectLoading(false);
+    }
+  };
   const mcpAddMutation = trpc.lexed.mcp.add.useMutation({ onSuccess: () => { void mcpListQuery.refetch(); void adminQuery.refetch(); setShowMcpAdd(false); setMcpDraft({ name: "", endpoint: "", transport: "http", authHeaders: "", enabled: true }); } });
   const mcpToggleMutation = trpc.lexed.mcp.toggle.useMutation({ onSuccess: () => { void mcpListQuery.refetch(); void adminQuery.refetch(); } });
   const mcpRemoveMutation = trpc.lexed.mcp.remove.useMutation({ onSuccess: () => { void mcpListQuery.refetch(); void adminQuery.refetch(); } });
@@ -723,6 +981,9 @@ export default function Home() {
   const [agentMode, setAgentMode] = useState(false);
   const [activeVmMessageId, setActiveVmMessageId] = useState<string | null>(null);
   const [vmActiveKeys, setVmActiveKeys] = useState<string[]>([]);
+  const [vmCursor, setVmCursor] = useState<AgentVmCursorState | null>(null);
+  const [pendingTakeover, setPendingTakeover] = useState<AgentTakeoverPrompt | null>(null);
+  const [takeoverSubmitting, setTakeoverSubmitting] = useState(false);
   const [composer, setComposer] = useState("");
   const [isThinking, setIsThinking] = useState(false);
   const [streamStatus, setStreamStatus] = useState("");
@@ -755,11 +1016,20 @@ export default function Home() {
   }, []);
   const [profileOpen, setProfileOpen] = useState(false);
   const [attachments, setAttachments] = useState<LexedAttachment[]>([]);
-  const [conversations, setConversations] = useState<Conversation[]>(() => loadStoredConversations());
-  const [activeConversationId, setActiveConversationId] = useState<string>(() =>
-    loadStoredActiveConversationId(loadStoredConversations())
-  );
+  const [conversations, setConversations] = useState<Conversation[]>(() => loadStoredConversations("guest_default"));
+  const [activeConversationId, setActiveConversationId] = useState<string>(() => conversations[0]?.id ?? "");
   const activeConversationIdRef = useRef(activeConversationId);
+  const [usageOpen, setUsageOpen] = useState(false);
+  const [thinkingPlugin, setThinkingPlugin] = useState<{ toolkit: string; label: string } | null>(null);
+  const [activeSkill, setActiveSkill] = useState<LexedSkill | null>(null);
+  const [skillModalOpen, setSkillModalOpen] = useState(false);
+  const [skillDraft, setSkillDraft] = useState({ name: "", slug: "", description: "", instruction: "" });
+  const [liveVideoSource, setLiveVideoSource] = useState<LiveVisionSourceKind>("none");
+  const [liveVideoStream, setLiveVideoStream] = useState<MediaStream | null>(null);
+  const liveVisionClientRef = useRef<LexedLiveVisionClient | null>(null);
+  const liveVideoPreviewRef = useRef<HTMLVideoElement | null>(null);
+  const vaultRestoredUidRef = useRef<string | null>(null);
+  const actorStorageLoadedKeyRef = useRef<string>("guest_default");
   const [openThreadMenuId, setOpenThreadMenuId] = useState<string | null>(null);
   const [renamingThreadId, setRenamingThreadId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
@@ -776,6 +1046,20 @@ export default function Home() {
   const [mediaStartedAt, setMediaStartedAt] = useState<number | null>(null);
   const [mediaElapsed, setMediaElapsed] = useState(0);
   const [mediaProgress, setMediaProgress] = useState(0);
+  const [mediaRunning, setMediaRunning] = useState(false);
+  const [mediaStudioPrompt, setMediaStudioPrompt] = useState("");
+  const [mediaAspectRatio, setMediaAspectRatio] = useState<MediaAspectRatio>("16:9");
+  const [mediaFormat, setMediaFormat] = useState<VideoFormat>("video");
+  const [mediaStyle, setMediaStyle] = useState<ImageStylePreset>("natural");
+  const [mediaRefImage, setMediaRefImage] = useState<StudioReferenceImage | null>(null);
+  const [mediaPipelineSteps, setMediaPipelineSteps] = useState<MediaPipelineStep[]>([]);
+  const [mediaResultKind, setMediaResultKind] = useState<"image" | "video" | null>(null);
+  const [mediaResultMime, setMediaResultMime] = useState<string | undefined>(undefined);
+  const [mediaResultSummary, setMediaResultSummary] = useState<string | undefined>(undefined);
+  const [mediaResultProvider, setMediaResultProvider] = useState<string | undefined>(undefined);
+  const [mediaStoryboardShots, setMediaStoryboardShots] = useState<
+    Array<{ visualPrompt: string; cameraMove: string }> | undefined
+  >(undefined);
   const [canvasPrompt, setCanvasPrompt] = useState("");
   const [canvasCode, setCanvasCode] = useState(EMPTY_CANVAS_HTML);
   const canvasCodeRef = useRef(canvasCode);
@@ -790,9 +1074,12 @@ export default function Home() {
   const canvasLoadWaitersRef = useRef(new Set<CanvasReadyWaiter>());
   const canvasPingWaitersRef = useRef(new Map<string, CanvasReadyWaiter>());
   const logoutMutation = trpc.auth.logout.useMutation();
-  const saveMemoryMutation = trpc.lexed.memory.save.useMutation({ onSuccess: () => memoriesQuery.refetch() });
-  const deleteMemoryMutation = trpc.lexed.memory.delete.useMutation({ onSuccess: () => memoriesQuery.refetch() });
-  const [memoryDraft, setMemoryDraft] = useState("");
+  const saveMemoryMutation = trpc.lexed.memory.save.useMutation({
+    onSuccess: (_res, variables) => {
+      void saveFirestoreMemory(variables.content);
+      void memoriesQuery.refetch();
+    },
+  });
   const [liveChat, setLiveChat] = useState(false);
   const [liveListening, setLiveListening] = useState(false);
   const [liveVoices, setLiveVoices] = useState<GoogleVoiceOption[]>([]);
@@ -834,6 +1121,13 @@ export default function Home() {
   const [upgradeReason, setUpgradeReason] = useState<string | null>(null);
   const [pendingFeatureSwitch, setPendingFeatureSwitch] =
     useState<PendingFeatureSwitch | null>(null);
+
+  const actorStorageKey = user
+    ? `user_${user.id}`
+    : snapshotQuery.data?.guestKey
+      ? `guest_${snapshotQuery.data.guestKey}`
+      : "guest_default";
+  const skillsList = snapshotQuery.data?.skills ?? BUILTIN_SKILLS;
 
   const activeConversation =
     conversations.find(item => item.id === activeConversationId) ??
@@ -966,6 +1260,10 @@ export default function Home() {
         setVmActiveKeys(Array.isArray(data.keys) ? data.keys : []);
         return;
       }
+      if (data.type === "pointer_state") {
+        setVmCursor(data.pointer ?? null);
+        return;
+      }
       if (data.type === "ready" && data.requestId) {
         const waiter = canvasPingWaitersRef.current.get(data.requestId);
         if (waiter) {
@@ -1029,6 +1327,109 @@ export default function Home() {
       return;
     }
 
+    if (billing === "setup_canceled") {
+      toast.info("Card setup was canceled.");
+      stripBillingParams();
+      return;
+    }
+
+    if (billing === "setup_success" && sessionId) {
+      if (authLoading) return;
+      let cancelled = false;
+      void (async () => {
+        try {
+          const res = await fetch("/api/stripe/verify-setup", {
+            method: "POST",
+            credentials: "include",
+            headers: {
+              "content-type": "application/json",
+              ...(await getAuthHeaders()),
+            },
+            body: JSON.stringify({ sessionId }),
+          });
+          const data = (await res.json().catch(() => null)) as {
+            saved?: boolean;
+            paymentMethod?: SavedPaymentMethodSummary;
+            message?: string;
+          } | null;
+          if (cancelled) return;
+          if (res.ok && data?.saved && data.paymentMethod) {
+            await saveFirestorePaymentMethod({
+              id: data.paymentMethod.id,
+              brand: data.paymentMethod.brand,
+              last4: data.paymentMethod.last4,
+              expMonth: data.paymentMethod.expMonth,
+              expYear: data.paymentMethod.expYear,
+              holderName: data.paymentMethod.holderName,
+              source: data.paymentMethod.source,
+              stripePaymentMethodId: data.paymentMethod.stripePaymentMethodId,
+              status: data.paymentMethod.status,
+              setAsMain: true,
+            });
+            await trpcUtils.lexed.paymentMethods.list.invalidate();
+            setSettingsInitialTab("account");
+            setUtilityPanel("settings");
+            toast.success(
+              `Card ending in ${data.paymentMethod.last4} saved as your main payment method.`
+            );
+            stripBillingParams();
+          } else if (res.status !== 401) {
+            toast.error(data?.message || "Could not verify your saved payment method yet.");
+            stripBillingParams();
+          }
+        } catch {
+          if (!cancelled) {
+            toast.error("Could not verify card setup session.");
+          }
+        }
+      })();
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (billing === "tokens_success" && sessionId) {
+      if (authLoading) return;
+      let cancelled = false;
+      void (async () => {
+        try {
+          const res = await fetch("/api/stripe/verify-token-pack", {
+            method: "POST",
+            credentials: "include",
+            headers: {
+              "content-type": "application/json",
+              ...(await getAuthHeaders()),
+            },
+            body: JSON.stringify({ sessionId }),
+          });
+          const data = (await res.json().catch(() => null)) as {
+            credited?: boolean;
+            tokensAdded?: number;
+            purchasedTokens?: number;
+            message?: string;
+          } | null;
+          if (cancelled) return;
+          if (res.ok && data?.credited) {
+            toast.success(
+              `Added ${(data.tokensAdded ?? 0).toLocaleString()} instant tokens to your reserve.`
+            );
+            void snapshotQuery.refetch();
+            stripBillingParams();
+          } else if (res.status !== 401) {
+            toast.error(data?.message || "Could not verify token pack purchase.");
+            stripBillingParams();
+          }
+        } catch {
+          if (!cancelled) {
+            toast.error("Could not verify token pack checkout.");
+          }
+        }
+      })();
+      return () => {
+        cancelled = true;
+      };
+    }
+
     if (billing === "success" && sessionId) {
       if (authLoading) return;
       let cancelled = false;
@@ -1046,10 +1447,26 @@ export default function Home() {
           const data = (await res.json().catch(() => null)) as {
             activated?: boolean;
             planTier?: "pro" | "ultra" | "free" | "owner";
+            savedPaymentMethod?: SavedPaymentMethodSummary;
             message?: string;
           } | null;
           if (cancelled) return;
           if (res.ok && data?.activated) {
+            if (data.savedPaymentMethod) {
+              await saveFirestorePaymentMethod({
+                id: data.savedPaymentMethod.id,
+                brand: data.savedPaymentMethod.brand,
+                last4: data.savedPaymentMethod.last4,
+                expMonth: data.savedPaymentMethod.expMonth,
+                expYear: data.savedPaymentMethod.expYear,
+                holderName: data.savedPaymentMethod.holderName,
+                source: data.savedPaymentMethod.source,
+                stripePaymentMethodId: data.savedPaymentMethod.stripePaymentMethodId,
+                status: data.savedPaymentMethod.status,
+                setAsMain: true,
+              });
+              await trpcUtils.lexed.paymentMethods.list.invalidate();
+            }
             toast.success(
               data.planTier === "ultra"
                 ? "Lexed Ultra is now active (18,000 daily token refresh)."
@@ -1078,47 +1495,397 @@ export default function Home() {
   }, [activeTool]);
 
   useEffect(() => {
+    if (actorStorageLoadedKeyRef.current === actorStorageKey) return;
+    actorStorageLoadedKeyRef.current = actorStorageKey;
+    const loaded = loadStoredConversations(actorStorageKey);
+    setConversations(loaded);
+    setActiveConversationId(loaded[0]?.id ?? "");
+  }, [actorStorageKey]);
+
+  useEffect(() => {
     try {
-      const compactConversations = conversations.map(conv => ({
-        ...conv,
-        messages: conv.messages.map(msg => ({
-          ...msg,
-          attachments: msg.attachments?.map(({ id, name, mimeType, size, kind }) => ({
-            id,
-            name,
-            mimeType,
-            size,
-            kind,
+      const compactConversations = conversations
+        .filter(conv => conv.messages.length > 0)
+        .map(conv => ({
+          ...conv,
+          messages: conv.messages.map(msg => ({
+            ...msg,
+            attachments: msg.attachments?.map(({ id, name, mimeType, size, kind }) => ({
+              id,
+              name,
+              mimeType,
+              size,
+              kind,
+            })),
+            mediaUrl:
+              msg.mediaUrl && (msg.mediaUrl.startsWith("blob:") || msg.mediaUrl.length > 4096)
+                ? undefined
+                : msg.mediaUrl,
+            agentSteps: msg.agentSteps?.map(step =>
+              step.observation?.screenshotDataUrl
+                ? {
+                    ...step,
+                    observation: {
+                      ...step.observation,
+                      screenshotDataUrl: undefined,
+                    },
+                  }
+                : step
+            ),
           })),
-          mediaUrl:
-            msg.mediaUrl && (msg.mediaUrl.startsWith("blob:") || msg.mediaUrl.length > 4096)
-              ? undefined
-              : msg.mediaUrl,
-          agentSteps: msg.agentSteps?.map(step =>
-            step.observation?.screenshotDataUrl
-              ? {
-                  ...step,
-                  observation: {
-                    ...step.observation,
-                    screenshotDataUrl: undefined,
-                  },
-                }
-              : step
-          ),
-        })),
-      }));
+        }));
       window.localStorage.setItem(
-        CONVERSATIONS_STORAGE_KEY,
+        getActorStorageKey(actorStorageKey),
         JSON.stringify(compactConversations)
-      );
-      window.localStorage.setItem(
-        ACTIVE_CONVERSATION_STORAGE_KEY,
-        activeConversationId
       );
     } catch {
       // Ignore storage quota issues
     }
-  }, [conversations, activeConversationId]);
+  }, [conversations, actorStorageKey]);
+
+  useEffect(() => {
+    if (liveVideoPreviewRef.current) {
+      liveVideoPreviewRef.current.srcObject = liveVideoStream;
+    }
+  }, [liveVideoStream]);
+
+  useEffect(() => {
+    const onAuthChanged = () => {
+      void trpcUtils.auth.me.invalidate();
+      void snapshotQuery.refetch();
+    };
+    window.addEventListener(AUTH_CHANGED_EVENT, onAuthChanged);
+    const unsubscribe = subscribeToAuth(nextUser => {
+      setFirebaseUser(nextUser);
+    });
+    return () => {
+      window.removeEventListener(AUTH_CHANGED_EVENT, onAuthChanged);
+      unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!firebaseUser || authLoading || user) return;
+    if (wasSessionCookieSyncedRecently(firebaseUser.uid)) return;
+    let cancelled = false;
+    void exchangeFirebaseSession(firebaseUser)
+      .then(() => {
+        if (cancelled) return;
+        void trpcUtils.auth.me.invalidate();
+        void snapshotQuery.refetch();
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [firebaseUser, authLoading, user]);
+
+  useEffect(() => {
+    const sealed = snapshotQuery.data?.sealedVault;
+    if (user && sealed) {
+      void saveFirestoreSealedVault(sealed);
+    }
+  }, [user, snapshotQuery.data?.sealedVault]);
+
+  useEffect(() => {
+    const uid = firebaseUser?.uid;
+    if (!uid || !firebaseUser?.emailVerified) {
+      setFirestorePhotoUrl(null);
+      setCloudBundle(null);
+      cloudThreadsLoadedUidRef.current = null;
+      cloudModelAppliedUidRef.current = null;
+      serverHydratedKeyRef.current = null;
+      syncedThreadSignaturesRef.current.clear();
+      return;
+    }
+
+    let cancelled = false;
+    if (firebaseUser.photoURL) {
+      setFirestorePhotoUrl(firebaseUser.photoURL);
+    }
+
+    void (async () => {
+      const [profile, prefs, instructions, cloudMemories, cloudThreads, cloudPaymentMethods] =
+        await Promise.all([
+          loadFirestoreUserProfile(uid),
+          loadFirestorePreferences(uid),
+          listFirestoreInstructions(uid),
+          listFirestoreMemories(uid),
+          loadFirestoreThreads(uid),
+          listFirestorePaymentMethods(uid),
+        ]);
+      if (cancelled) return;
+
+      if (profile?.photoUrl) {
+        setFirestorePhotoUrl(profile.photoUrl);
+      }
+
+      if (prefs) {
+        if (THINKING.some(t => t.id === prefs.defaultThinkingTier)) {
+          setThinking(prefs.defaultThinkingTier as ThinkingName);
+        }
+        if (prefs.voiceId) setLiveVoice(prefs.voiceId);
+        if (prefs.voiceTone) setLiveTone(prefs.voiceTone);
+      }
+
+      if (cloudThreadsLoadedUidRef.current !== uid) {
+        cloudThreadsLoadedUidRef.current = uid;
+        if (cloudThreads.length > 0) {
+          const starterIds = new Set(["launch", "systems", "story"]);
+          const mappedCloud: Conversation[] = cloudThreads.map(thread => {
+            const lockedFeature: ChatFeature | null =
+              thread.mode === "agent" ||
+              thread.mode === "code" ||
+              thread.mode === "research" ||
+              thread.mode === "image" ||
+              thread.mode === "video"
+                ? thread.mode
+                : null;
+            const conv: Conversation = {
+              id: thread.id,
+              title: thread.title,
+              time: thread.updatedAtMs
+                ? new Date(thread.updatedAtMs).toLocaleDateString(undefined, { month: "short", day: "numeric" })
+                : "Cloud",
+              updatedAtMs: thread.updatedAtMs || Date.now(),
+              lockedFeature,
+              messages: thread.messages.map(msg => ({
+                id: msg.id,
+                role: msg.role,
+                content: msg.content,
+                meta: `${msg.model} · ${msg.thinkingTier}`,
+              })),
+            };
+            const last = conv.messages[conv.messages.length - 1];
+            syncedThreadSignaturesRef.current.set(
+              conv.id,
+              `${conv.id}:${conv.title}:${conv.messages.length}:${last?.id ?? ""}:${last?.content.length ?? 0}`
+            );
+            return conv;
+          });
+
+          setConversations(prev => {
+            const cloudIds = new Set(mappedCloud.map(c => c.id));
+            const activeEmptyNew =
+              prev.find(c => c.id === activeConversationIdRef.current && c.messages.length === 0) ??
+              createFreshNewChat();
+            const localExtras = prev.filter(
+              c =>
+                c.id !== activeEmptyNew.id &&
+                !cloudIds.has(c.id) &&
+                c.messages.length > 0 &&
+                !starterIds.has(c.id)
+            );
+            const merged = [...mappedCloud, ...localExtras].sort(
+              (a, b) => (b.updatedAtMs ?? 0) - (a.updatedAtMs ?? 0)
+            );
+            // Always land returning/signed-in users on a fresh "New chat" while keeping saved threads in sidebar.
+            return [activeEmptyNew, ...merged];
+          });
+        }
+      }
+
+      if (vaultRestoredUidRef.current !== uid) {
+        vaultRestoredUidRef.current = uid;
+        const vaultCiphertext = await loadFirestoreSealedVault(uid);
+        if (!cancelled && vaultCiphertext) {
+          void restoreVaultMutation
+            .mutateAsync({ ciphertext: vaultCiphertext })
+            .then(() => {
+              void snapshotQuery.refetch();
+              void userSettingsQuery.refetch();
+              void memoriesQuery.refetch();
+              void trpcUtils.lexed.paymentMethods.list.invalidate();
+            })
+            .catch(() => undefined);
+        }
+      }
+
+      setCloudBundle({
+        uid,
+        prefs,
+        instructions,
+        memories: cloudMemories,
+        paymentMethods: cloudPaymentMethods,
+      });
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [firebaseUser?.uid, firebaseUser?.emailVerified, firebaseUser?.photoURL]);
+
+  useEffect(() => {
+    if (!cloudBundle?.prefs || snapshotQuery.isLoading) return;
+    if (cloudModelAppliedUidRef.current === cloudBundle.uid) return;
+    cloudModelAppliedUidRef.current = cloudBundle.uid;
+    const targetModel = cloudBundle.prefs.defaultModel;
+    const isAllowed = MODELS.some(m => m.name === targetModel);
+    const hasUltraAccess = Boolean(snapshotQuery.data?.hasUltra || snapshotQuery.data?.isOwner);
+    const hasProAccess = Boolean(snapshotQuery.data?.hasPro || hasUltraAccess);
+    const canUseModel = isUltraModel(targetModel)
+      ? hasUltraAccess
+      : isProModel(targetModel)
+        ? hasProAccess
+        : true;
+    if (isAllowed && canUseModel) {
+      setModel(targetModel as ModelName);
+    }
+  }, [cloudBundle, snapshotQuery.isLoading, snapshotQuery.data?.hasPro, snapshotQuery.data?.hasUltra, snapshotQuery.data?.isOwner]);
+
+  useEffect(() => {
+    if (authLoading || !user || !cloudBundle) return;
+    const hydrationKey = `${user.id}:${cloudBundle.uid}`;
+    if (serverHydratedKeyRef.current === hydrationKey) return;
+    serverHydratedKeyRef.current = hydrationKey;
+
+    void (async () => {
+      try {
+        await syncFromCloudMutation.mutateAsync({
+          preferences: cloudBundle.prefs
+            ? {
+                enableCustomization: cloudBundle.prefs.enableCustomization,
+                baseStyle: cloudBundle.prefs.baseStyle,
+                customInstructionsText: cloudBundle.prefs.customInstructionsText,
+                nickname: cloudBundle.prefs.nickname,
+                aboutYou: cloudBundle.prefs.aboutYou,
+                instructionsEnabled: cloudBundle.prefs.instructionsEnabled,
+                memoryEnabled: cloudBundle.prefs.memoryEnabled,
+                voiceProvider: cloudBundle.prefs.voiceProvider,
+                voiceId: cloudBundle.prefs.voiceId,
+                voiceTone: cloudBundle.prefs.voiceTone,
+                voiceStyle: cloudBundle.prefs.voiceStyle,
+                activityEnabled: cloudBundle.prefs.activityEnabled,
+                autoDeleteMonths: cloudBundle.prefs.autoDeleteMonths,
+              }
+            : undefined,
+          instructions: cloudBundle.instructions.map(rule => ({
+            id: rule.id,
+            title: rule.title,
+            rule: rule.rule,
+            enabled: rule.enabled,
+          })),
+          memories: cloudBundle.memories.map(m => m.content),
+          paymentMethods: cloudBundle.paymentMethods.map(card => ({
+            id: card.id,
+            brand: card.brand,
+            last4: card.last4,
+            expMonth: card.expMonth,
+            expYear: card.expYear,
+            holderName: card.holderName,
+            isDefault: card.isDefault,
+            status: card.status,
+            source: card.source,
+            stripePaymentMethodId: card.stripePaymentMethodId,
+            createdAtMs: card.createdAtMs,
+            updatedAtMs: card.updatedAtMs,
+          })),
+        });
+        const [refreshedSettings, refreshedMemories, refreshedMethods] = await Promise.all([
+          userSettingsQuery.refetch(),
+          memoriesQuery.refetch(),
+          trpcUtils.lexed.paymentMethods.list.fetch().catch(() => [] as SavedPaymentMethodSummary[]),
+        ]);
+
+        if (!cloudBundle.prefs) {
+          const serverSettings = refreshedSettings.data;
+          await saveFirestorePreferences({
+            ...DEFAULT_FIRESTORE_PREFERENCES,
+            ...(serverSettings
+              ? {
+                  enableCustomization: serverSettings.enableCustomization,
+                  baseStyle: serverSettings.baseStyle,
+                  customInstructionsText: serverSettings.customInstructionsText,
+                  nickname: serverSettings.nickname,
+                  aboutYou: serverSettings.aboutYou,
+                  instructionsEnabled: serverSettings.instructionsEnabled,
+                  memoryEnabled: serverSettings.memoryEnabled,
+                  voiceProvider: serverSettings.voiceProvider,
+                  voiceId: serverSettings.voiceId,
+                  voiceTone: serverSettings.voiceTone,
+                  voiceStyle: serverSettings.voiceStyle,
+                  activityEnabled: serverSettings.activityEnabled,
+                  autoDeleteMonths: serverSettings.autoDeleteMonths,
+                }
+              : {}),
+            defaultModel: model,
+            defaultThinkingTier: thinking,
+          });
+        }
+
+        const existingCloudSet = new Set(
+          cloudBundle.memories.map(m => m.content.trim().toLowerCase())
+        );
+        const serverMemoriesToSeed = (refreshedMemories.data ?? []).filter(
+          m => !existingCloudSet.has(m.content.trim().toLowerCase())
+        );
+        if (serverMemoriesToSeed.length > 0) {
+          await Promise.all(
+            serverMemoriesToSeed.slice(0, 25).map(m => saveFirestoreMemory(m.content))
+          );
+        }
+
+        const existingCloudCardIds = new Set(cloudBundle.paymentMethods.map(c => c.id));
+        const serverCardsToSeed = refreshedMethods.filter(
+          c => !existingCloudCardIds.has(c.id)
+        );
+        for (const card of serverCardsToSeed.slice(0, 10)) {
+          await saveFirestorePaymentMethod({
+            id: card.id,
+            brand: card.brand,
+            last4: card.last4,
+            expMonth: card.expMonth,
+            expYear: card.expYear,
+            holderName: card.holderName,
+            source: card.source,
+            stripePaymentMethodId: card.stripePaymentMethodId,
+            status: card.status,
+            setAsMain: card.isDefault,
+          });
+        }
+      } catch (err) {
+        console.warn("[CloudSync] Hydration failed:", err);
+      }
+    })();
+  }, [authLoading, user, cloudBundle]);
+
+  useEffect(() => {
+    if (!firebaseUser?.uid || !firebaseUser.emailVerified || isThinking) return;
+    if (cloudThreadsLoadedUidRef.current !== firebaseUser.uid) return;
+
+    const toSync = conversations.filter(conv => {
+      const nonEmptyCount = conv.messages.filter(m => m.content.trim().length > 0).length;
+      if (nonEmptyCount === 0) return false;
+      const last = conv.messages[conv.messages.length - 1];
+      const sig = `${conv.id}:${conv.title}:${conv.messages.length}:${last?.id ?? ""}:${last?.content.length ?? 0}`;
+      if (syncedThreadSignaturesRef.current.get(conv.id) === sig) return false;
+      syncedThreadSignaturesRef.current.set(conv.id, sig);
+      return true;
+    });
+
+    if (toSync.length === 0) return;
+
+    void Promise.all(
+      toSync.slice(0, 5).map(conv =>
+        syncFirestoreThreadMessages({
+          threadId: conv.id,
+          title: conv.title,
+          model,
+          thinkingTier: thinking,
+          mode: conv.lockedFeature || "chat",
+          messages: conv.messages
+            .filter(m => m.content.trim().length > 0)
+            .map(m => ({
+              id: m.id,
+              role: m.role,
+              content: m.content,
+              model,
+              thinkingTier: thinking,
+            })),
+        })
+      )
+    );
+  }, [conversations, isThinking, firebaseUser?.uid, firebaseUser?.emailVerified, model, thinking]);
 
   useEffect(() => {
     const s = userSettingsQuery.data;
@@ -1184,6 +1951,18 @@ export default function Home() {
     };
   }, [plusOpen, modelOpen]);
 
+  useEffect(() => {
+    if (!utilityPanel && !skillModalOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setUtilityPanel(null);
+        setSkillModalOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [utilityPanel, skillModalOpen]);
+
   const selectedThinking = THINKING.find(item => item.id === thinking)!;
   const owner = Boolean(snapshotQuery.data?.isOwner);
   const hasPro = Boolean(snapshotQuery.data?.hasPro || owner);
@@ -1191,6 +1970,8 @@ export default function Home() {
   const planTier = snapshotQuery.data?.planTier ?? (user ? "free" : "guest");
   const guestUsesRemaining = snapshotQuery.data?.guestUsesRemaining ?? 5;
   const displayName = firstName(user?.name);
+  const rawPhotoUrl = firebaseUser?.photoURL || firestorePhotoUrl || null;
+  const userPhotoUrl = rawPhotoUrl && avatarErrorUrl !== rawPhotoUrl ? rawPhotoUrl : null;
   const balanceLabel = owner
     ? "∞ Tokens"
     : !user
@@ -1207,15 +1988,30 @@ export default function Home() {
   };
 
   const guardProAccess = (opts: { modelName?: string; feature?: string }): boolean => {
-    if (hasPro) return true;
-    if (opts.modelName && isProModel(opts.modelName)) {
-      openUpgradeModal(`${opts.modelName} is a Pro model`);
-      return false;
+    if (opts.modelName && isUltraModel(opts.modelName)) {
+      if (!hasUltra) {
+        openUpgradeModal(`${opts.modelName} is an Ultra model`);
+        return false;
+      }
+    } else if (opts.modelName && isProModel(opts.modelName)) {
+      if (!hasPro) {
+        openUpgradeModal(`${opts.modelName} is a Pro model`);
+        return false;
+      }
     }
-    if (opts.feature && isProFeature(opts.feature)) {
-      openUpgradeModal("Lexed Code is a Pro feature");
-      return false;
+
+    if (opts.feature && isUltraFeature(opts.feature)) {
+      if (!hasUltra) {
+        openUpgradeModal("Agent Mode is an Ultra feature");
+        return false;
+      }
+    } else if (opts.feature && isProFeature(opts.feature)) {
+      if (!hasPro) {
+        openUpgradeModal("Lexed Code is a Pro feature");
+        return false;
+      }
     }
+
     return true;
   };
 
@@ -1225,6 +2021,7 @@ export default function Home() {
       return;
     }
     setModel(nextModel);
+    void saveFirestorePreferences({ defaultModel: nextModel });
   };
 
   const handleServerAccessRejection = (
@@ -1345,12 +2142,31 @@ export default function Home() {
     toast.info(`Created a new chat for ${getFeatureLabel(feature)}.`);
   };
 
+  const openConnectorsPanel = () => {
+    if (!user) {
+      toast.info("Sign in to access Connectors.");
+      startLogin();
+      return;
+    }
+    setUtilityPanel("connections");
+  };
+
+  const openPluginsPanel = () => {
+    if (!user) {
+      toast.info("Sign in to access Plugins.");
+      startLogin();
+      return;
+    }
+    setUtilityPanel("plugins");
+  };
+
   const setTool = (tool: ToolId) => {
     if (tool === "code" && !guardProAccess({ feature: "code" })) {
       return;
     }
     if (tool === "agent") {
       const turningOn = !agentMode;
+      if (turningOn && !guardProAccess({ feature: "agent" })) return;
       if (turningOn && !guardFeatureSwitch("agent")) return;
       setAgentMode(turningOn);
       setActiveTool(current => current === "canvas" ? current : null);
@@ -1394,6 +2210,7 @@ export default function Home() {
           item.id === conversationId ? { ...item, title: trimmed } : item
         )
       );
+      void renameFirestoreThread(conversationId, trimmed);
     }
     setRenamingThreadId(null);
     setRenameDraft("");
@@ -1402,6 +2219,8 @@ export default function Home() {
 
   const deleteConversation = (conversationId: string) => {
     setOpenThreadMenuId(null);
+    syncedThreadSignaturesRef.current.delete(conversationId);
+    void deleteFirestoreThread(conversationId);
     if (renamingThreadId === conversationId) {
       setRenamingThreadId(null);
       setRenameDraft("");
@@ -1665,6 +2484,7 @@ export default function Home() {
         });
       } finally {
         setVmActiveKeys([]);
+        setVmCursor(null);
       }
     }
     ensureConversationOwnsFrame();
@@ -1680,6 +2500,33 @@ export default function Home() {
       throw new Error(body?.message || "Lexed could not return the Agent VM observation.");
     }
     return observation;
+  };
+
+  const handleCompleteTakeover = async (payload: {
+    requestId: string;
+    completed: boolean;
+    note: string;
+  }) => {
+    setTakeoverSubmitting(true);
+    try {
+      const response = await fetch("/api/chat/agent-takeover", {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json", ...(await getAuthHeaders()) },
+        body: JSON.stringify(payload),
+      });
+      if (!response.ok) {
+        const body = (await response.json().catch(() => null)) as { message?: string } | null;
+        throw new Error(body?.message || "Could not hand control back to Lexed.");
+      }
+      setPendingTakeover(null);
+      setStreamStatus("Resuming Agent Mode with your note…");
+      toast.success(payload.completed ? "Control handed back to Lexed." : "Takeover cancelled.");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Could not complete takeover.");
+    } finally {
+      setTakeoverSubmitting(false);
+    }
   };
 
   const streamChatTurn = async (
@@ -1698,8 +2545,9 @@ export default function Home() {
   ) => {
     const controller = new AbortController();
     activeAbortControllerRef.current = controller;
+    setThinkingPlugin(null);
     const isLive = Boolean(request.liveMode ?? liveChatRef.current);
-    const crossChatMemory = isLive
+    const crossChatMemoryList = isLive
       ? conversations
           .filter(c => c.id !== conversationId && c.messages.length > 0)
           .slice(0, 6)
@@ -1709,6 +2557,7 @@ export default function Home() {
             return snippet ? `${c.title}: ${snippet}` : c.title;
           })
       : [];
+    const crossChatMemory = crossChatMemoryList.join("\n").slice(0, 4000);
     try {
       const response = await fetch("/api/chat", {
         method: "POST",
@@ -1723,10 +2572,11 @@ export default function Home() {
           agentMode: Boolean(request.agentMode),
           liveMode: isLive,
           voiceTone: liveTone,
+          ...(activeSkill ? { skillId: activeSkill.id, skillSlug: activeSkill.slug } : {}),
           ...(request.attachments?.length
             ? { attachments: serializeAttachmentsForApi(request.attachments) }
             : {}),
-          ...(crossChatMemory.length ? { crossChatMemory } : {}),
+          ...(crossChatMemory ? { crossChatMemory } : {}),
           ...(request.canvasAgent ? { canvasHtml: canvasCodeRef.current } : {}),
         }),
         signal: controller.signal,
@@ -1744,6 +2594,20 @@ export default function Home() {
       await readSseEvents(response, async event => {
         if (event.type === "status") {
           if (activeConversationIdRef.current === conversationId) setStreamStatus(event.text);
+        } else if (event.type === "thinking_plugin") {
+          setThinkingPlugin({ toolkit: event.toolkit, label: event.label });
+          if (activeConversationIdRef.current === conversationId) {
+            setStreamStatus(event.label);
+          }
+          updateConversationMessage(conversationId, messageId, message => ({
+            ...message,
+            pluginToolkit: event.toolkit,
+          }));
+        } else if (event.type === "confirm_action") {
+          updateConversationMessage(conversationId, messageId, message => ({
+            ...message,
+            pendingActions: [...(message.pendingActions ?? []), event.action],
+          }));
         } else if (event.type === "text") {
           assembled += event.text;
           fullContent += event.text;
@@ -1751,19 +2615,36 @@ export default function Home() {
           if (request.canvas && activeConversationIdRef.current === conversationId) replaceCanvasCode(stripCanvasFences(fullContent));
         } else if (event.type === "agent_step") {
           const step: AgentStepUpdate = { step: event.step, tool: event.tool, status: event.status, text: event.text, observation: event.observation };
+          if (event.observation?.cursor) {
+            setVmCursor(event.observation.cursor);
+          }
+          if (event.observation?.kind === "takeover" && event.observation.takeover?.status !== "waiting") {
+            setPendingTakeover(null);
+          }
           updateConversationMessage(conversationId, messageId, message => ({
             ...message,
             agentMode: true,
             agentSteps: [...(message.agentSteps ?? []).filter(item => !(item.step === step.step && item.tool === step.tool)), step],
           }));
+        } else if (event.type === "agent_takeover") {
+          setPendingTakeover(event.takeover);
+          if (activeConversationIdRef.current === conversationId) {
+            setStreamStatus(`Waiting for your takeover in ${event.takeover.service}…`);
+          }
         } else if (event.type === "canvas_action") {
           if (activeConversationIdRef.current === conversationId) setStreamStatus(event.action === "playtest" ? "Observing VM…" : "Updating VM…");
           await executeCanvasAction(event, controller.signal, conversationId, messageId);
+        } else if (event.type === "memory_saved") {
+          void saveFirestoreMemory(event.content);
+          void memoriesQuery.refetch();
         } else if (event.type === "complete") {
           completed = true;
           finishReason = event.finishReason;
           continuable = event.continuable;
           updateConversationMessage(conversationId, messageId, message => ({ ...message, continuable, finishReason }));
+          if (event.usage) {
+            void snapshotQuery.refetch();
+          }
         } else if (event.type === "error") {
           throw new Error(event.message || "Lexed could not complete that turn.");
         }
@@ -1771,6 +2652,7 @@ export default function Home() {
       if (!completed) throw new Error("Lexed's stream ended before completion.");
       return { text: assembled, finishReason, continuable };
     } finally {
+      setThinkingPlugin(null);
       if (activeAbortControllerRef.current === controller) activeAbortControllerRef.current = null;
     }
   };
@@ -1888,19 +2770,33 @@ export default function Home() {
       setVoiceoverLoadingId(options.messageId);
     }
 
-    const speakInBrowser = () => {
+    const speakInBrowser = async () => {
       if (!("speechSynthesis" in window)) {
         if (options?.messageId) {
           setSpeakingMessageId(null);
           setVoiceoverLoadingId(null);
         }
-        return;
+        return false;
       }
       window.speechSynthesis.cancel();
+      let voices = window.speechSynthesis.getVoices();
+      if (voices.length === 0) {
+        await new Promise<void>(resolve => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            window.speechSynthesis.removeEventListener?.("voiceschanged", finish);
+            resolve();
+          };
+          window.speechSynthesis.addEventListener?.("voiceschanged", finish);
+          window.setTimeout(finish, 250);
+        });
+        voices = window.speechSynthesis.getVoices();
+      }
       const utterance = new SpeechSynthesisUtterance(speakable.slice(0, 3800));
-      const voices = window.speechSynthesis.getVoices();
       const preferred = voices.find(voice => voice.name.toLowerCase().includes(selected?.name.toLowerCase() ?? ""))
-        ?? voices.find(voice => selected?.group === "Female" ? /female|samantha|victoria|zira|karen/i.test(voice.name) : /male|daniel|david|alex|george/i.test(voice.name))
+        ?? voices.find(voice => selected?.group === "Female" ? /female|samantha|victoria|zira|karen|aria/i.test(voice.name) : /male|daniel|david|alex|george/i.test(voice.name))
         ?? voices.find(voice => voice.lang.startsWith("en"));
       if (preferred) utterance.voice = preferred;
       utterance.rate = liveTone === "Energetic" ? 1.1 : liveTone === "Calm" ? 0.94 : 1.02;
@@ -1916,6 +2812,7 @@ export default function Home() {
         setSpeakingMessageId(options.messageId);
       }
       window.speechSynthesis.speak(utterance);
+      return true;
     };
 
     try {
@@ -1931,8 +2828,15 @@ export default function Home() {
           title: options?.messageId ? `Chat Voiceover (${liveTone})` : `Live Chat (${liveTone})`,
         }),
       });
-      if (!response.ok) throw new Error("Server voice playback is unavailable.");
-      const url = URL.createObjectURL(await response.blob());
+      if (!response.ok) {
+        const err = (await response.json().catch(() => null)) as { message?: string } | null;
+        throw new Error(err?.message || "Server voice playback is unavailable.");
+      }
+      const blob = await response.blob();
+      if (blob.size < 64) {
+        throw new Error("Empty voice audio returned.");
+      }
+      const url = URL.createObjectURL(blob);
       if (speechUrlRef.current) URL.revokeObjectURL(speechUrlRef.current);
       speechUrlRef.current = url;
       speechAudioRef.current?.pause();
@@ -1944,7 +2848,9 @@ export default function Home() {
         if (options?.messageId) setSpeakingMessageId(null);
       };
       audio.onerror = () => {
-        if (options?.messageId) setSpeakingMessageId(null);
+        void speakInBrowser().then(ok => {
+          if (!ok && options?.messageId) setSpeakingMessageId(null);
+        });
       };
       if (options?.messageId) {
         setVoiceoverLoadingId(null);
@@ -1952,11 +2858,13 @@ export default function Home() {
       }
       await audio.play();
     } catch {
-      if (!options?.requireLive || liveChatRef.current) {
-        speakInBrowser();
-      } else if (options?.messageId) {
+      const started = !options?.requireLive || liveChatRef.current
+        ? await speakInBrowser().catch(() => false)
+        : false;
+      if (!started && options?.messageId) {
         setVoiceoverLoadingId(null);
         setSpeakingMessageId(null);
+        toast.error("Voice playback is unavailable right now.");
       }
     }
   };
@@ -1966,6 +2874,11 @@ export default function Home() {
   };
 
   const toggleMessageVoiceover = async (message: Message) => {
+    if (!user) {
+      toast.info("Sign in to use Voiceover.");
+      startLogin();
+      return;
+    }
     if (speakingMessageId === message.id || voiceoverLoadingId === message.id) {
       stopVoiceover();
       return;
@@ -2062,7 +2975,11 @@ export default function Home() {
             const data = (await res.json().catch(() => null)) as { text?: string; message?: string } | null;
             if (!res.ok) throw new Error(data?.message || "Transcription failed.");
             if (data?.text?.trim()) {
-              void handleSend(data.text.trim());
+              const spoken = data.text.trim();
+              if (activeTool === "image" || activeTool === "video") {
+                setMediaStudioPrompt(spoken);
+              }
+              void handleSend(spoken);
             }
           } catch (err) {
             setLiveError(err instanceof Error ? err.message : "Voice transcription failed.");
@@ -2080,6 +2997,10 @@ export default function Home() {
 
   const stopLiveChat = () => {
     liveChatRef.current = false;
+    liveVisionClientRef.current?.disconnect();
+    liveVisionClientRef.current = null;
+    setLiveVideoSource("none");
+    setLiveVideoStream(null);
     recognitionRef.current?.abort?.();
     recognitionRef.current = null;
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
@@ -2100,6 +3021,93 @@ export default function Home() {
     setLiveChat(false);
   };
 
+  const connectLiveVisionSocket = (overrideVoice?: { voiceId: string; voiceTone: string }) => {
+    const convId = activeConversationIdRef.current;
+    const crossMem = conversations
+      .filter(c => c.id !== convId && c.messages.length > 0)
+      .slice(0, 5)
+      .map(c => {
+        const last = [...c.messages].reverse().find(m => m.content.trim());
+        return last ? `${c.title}: ${last.content.slice(0, 120)}` : c.title;
+      })
+      .join("\n");
+
+    liveVisionClientRef.current?.disconnect();
+    const client = new LexedLiveVisionClient({
+      onStatus: text => setStreamStatus(text),
+      onInputTranscript: (text, finished) => {
+        if (!finished || !text.trim()) return;
+        appendMessageToConversation(activeConversationIdRef.current, {
+          id: crypto.randomUUID(),
+          role: "user",
+          content: text.trim(),
+        });
+      },
+      onOutputTranscript: (text, finished) => {
+        if (!finished || !text.trim()) return;
+        appendMessageToConversation(activeConversationIdRef.current, {
+          id: crypto.randomUUID(),
+          role: "assistant",
+          content: text.trim(),
+          meta: `Live Voice · ${overrideVoice?.voiceTone ?? liveTone}`,
+        });
+      },
+      onUsage: () => {
+        void snapshotQuery.refetch();
+      },
+      onVideoStreamChange: (source, stream) => {
+        setLiveVideoSource(source);
+        setLiveVideoStream(stream);
+      },
+      onError: (_code, message) => {
+        if (message) setLiveError(message);
+      },
+    });
+    liveVisionClientRef.current = client;
+    client.connect({
+      voiceId: overrideVoice?.voiceId ?? liveVoice,
+      voiceTone: overrideVoice?.voiceTone ?? liveTone,
+      skillId: activeSkill?.id,
+      skillSlug: activeSkill?.slug,
+      crossChatMemory: crossMem,
+    });
+    return client;
+  };
+
+  const toggleLiveVideoFeed = async (kind: "camera" | "screen") => {
+    if (!user) {
+      toast.info("Sign in to share camera or screen with Lexed Live.");
+      startLogin();
+      return;
+    }
+    const client = liveVisionClientRef.current ?? connectLiveVisionSocket();
+    if (liveVideoSource === kind) {
+      client.stopVideoFeed();
+      setLiveVideoSource("none");
+      setLiveVideoStream(null);
+      return;
+    }
+    try {
+      setLiveError("");
+      await client.startVideoFeed(kind);
+    } catch (err) {
+      setLiveError(err instanceof Error ? err.message : `Could not start ${kind} sharing.`);
+    }
+  };
+
+  const rotateLiveVoice = () => {
+    const next = getNextRotatedVoice(liveVoice);
+    setLiveVoice(next.id);
+    setLiveTone(next.toneStyle);
+    if (user) {
+      updateUserSettingsMutation.mutate({ voiceId: next.id, voiceTone: next.toneStyle });
+    }
+    if (liveChatRef.current) {
+      connectLiveVisionSocket({ voiceId: next.id, voiceTone: next.toneStyle });
+    }
+    toast.info(`Voice switched to ${next.name} (${next.tone})`);
+  };
+
   const activateLiveChatSession = async () => {
     liveChatRef.current = true;
     setLiveError("");
@@ -2110,41 +3118,50 @@ export default function Home() {
     setLiveListening(false);
 
     void loadGoogleLiveVoices();
+    const client = connectLiveVisionSocket();
 
-    const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-    if (!SpeechRecognition) {
-      return;
-    }
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      stream.getTracks().forEach(track => track.stop());
-      if (!liveChatRef.current) return;
-      const recognition = new SpeechRecognition();
-      recognition.continuous = true;
-      recognition.interimResults = false;
-      recognition.lang = "en-US";
-      recognition.onresult = (event: any) => {
-        for (let index = event.resultIndex; index < event.results.length; index += 1) {
-          if (event.results[index].isFinal) void handleSend(event.results[index][0].transcript);
-        }
-      };
-      recognition.onerror = (event: any) => {
-        if (event.error !== "aborted" && event.error !== "no-speech") setLiveError(`Microphone notice: ${event.error}`);
-      };
-      recognition.onend = () => {
-        if (liveChatRef.current) {
-          try { recognition.start(); } catch { /* browser may still be stopping */ }
-        }
-      };
-      recognitionRef.current = recognition;
+      await client.startMicrophone();
       setLiveListening(true);
-      recognition.start();
     } catch {
-      setLiveListening(false);
+      const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+      if (!SpeechRecognition) return;
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        stream.getTracks().forEach(track => track.stop());
+        if (!liveChatRef.current) return;
+        const recognition = new SpeechRecognition();
+        recognition.continuous = true;
+        recognition.interimResults = false;
+        recognition.lang = "en-US";
+        recognition.onresult = (event: any) => {
+          for (let index = event.resultIndex; index < event.results.length; index += 1) {
+            if (event.results[index].isFinal) void handleSend(event.results[index][0].transcript);
+          }
+        };
+        recognition.onerror = (event: any) => {
+          if (event.error !== "aborted" && event.error !== "no-speech") setLiveError(`Microphone notice: ${event.error}`);
+        };
+        recognition.onend = () => {
+          if (liveChatRef.current) {
+            try { recognition.start(); } catch { /* browser may still be stopping */ }
+          }
+        };
+        recognitionRef.current = recognition;
+        setLiveListening(true);
+        recognition.start();
+      } catch {
+        setLiveListening(false);
+      }
     }
   };
 
   const startLiveChat = async () => {
+    if (!user) {
+      toast.info("Sign in to use Live Voice & Camera.");
+      startLogin();
+      return;
+    }
     if (liveChat) {
       stopLiveChat();
       return;
@@ -2257,6 +3274,8 @@ export default function Home() {
       canvasFrameReadyRef.current = false;
       setActiveVmMessageId(assistantId);
       setVmActiveKeys([]);
+      setVmCursor(null);
+      setPendingTakeover(null);
       appendMessageToConversation(conversationId, {
         id: assistantId,
         role: "assistant",
@@ -2300,6 +3319,8 @@ export default function Home() {
         if (!stopped) appendMessageToConversation(conversationId, { id: crypto.randomUUID(), role: "assistant", content: error instanceof Error ? error.message : "Agent Mode could not complete that turn. Try again.", meta: "Turn paused", durationMs: elapsed, thinkingTopic: activeTaskTopicRef.current });
       } finally {
         setVmActiveKeys([]);
+        setVmCursor(null);
+        setPendingTakeover(null);
       }
       return;
     }
@@ -2360,52 +3381,106 @@ export default function Home() {
   const runMedia = async (
     prompt: string,
     kind: "image" | "video",
-    conversationId = activeConversationId
+    conversationId = activeConversationId,
+    options?: {
+      aspectRatio?: MediaAspectRatio;
+      format?: VideoFormat;
+      style?: ImageStylePreset;
+      referenceImage?: StudioReferenceImage | null;
+    }
   ) => {
+    const cleanPrompt = prompt.trim();
+    if (!cleanPrompt) return;
+    const aspectRatio = options?.aspectRatio ?? mediaAspectRatio;
+    const format = options?.format ?? mediaFormat;
+    const style = options?.style ?? mediaStyle;
+    const referenceImage = options?.referenceImage !== undefined ? options.referenceImage : mediaRefImage;
+
+    setMediaStudioPrompt(cleanPrompt);
     setMediaUrl(prev => {
       if (prev && prev.startsWith("blob:")) URL.revokeObjectURL(prev);
       return null;
     });
     setMediaError("");
+    setMediaResultKind(kind);
+    setMediaResultMime(undefined);
+    setMediaResultSummary(undefined);
+    setMediaResultProvider(undefined);
+    setMediaStoryboardShots(undefined);
+    setMediaPipelineSteps(buildInitialMediaPipelineSteps(kind, format));
     setMediaStartedAt(Date.now());
     setMediaElapsed(0);
-    setMediaProgress(12);
-    setStreamStatus(kind === "video" ? "Directing Lexed Reel…" : "Generating image…");
-    try {
-      const response = await fetch("/api/media/generate", {
-        method: "POST",
-        credentials: "include",
-        headers: { "content-type": "application/json", ...(await getAuthHeaders()) },
-        body: JSON.stringify({ prompt, kind }),
+    setMediaProgress(10);
+    setMediaRunning(true);
+    setStreamStatus(
+      kind === "video" ? "Starting Galaxe 1 pipeline…" : "Starting Lexed Studio pipeline…"
+    );
+
+    const requestPayload = {
+      prompt: cleanPrompt,
+      kind,
+      aspectRatio,
+      format,
+      style,
+      referenceImage: referenceImage
+        ? { mimeType: referenceImage.mimeType, data: referenceImage.data }
+        : null,
+    };
+
+    const upsertPipelineStep = (nextStep: MediaPipelineStep) => {
+      setMediaPipelineSteps(prev => {
+        const list = prev.length ? [...prev] : buildInitialMediaPipelineSteps(kind, format);
+        const idx = list.findIndex(item => item.id === nextStep.id);
+        if (idx >= 0) {
+          list[idx] = nextStep;
+        } else {
+          list.push(nextStep);
+        }
+        const total = Math.max(1, list.length);
+        const doneCount = list.filter(
+          item =>
+            item.status === "done" || item.status === "fallback" || item.status === "skipped"
+        ).length;
+        const activeBonus = list.some(item => item.status === "active") ? 0.45 : 0;
+        setMediaProgress(Math.min(96, Math.max(10, Math.round(((doneCount + activeBonus) / total) * 100))));
+        return list;
       });
-      const result = (await response.json().catch(() => null)) as {
-        url?: string;
-        kind?: string;
-        plan?: MotionVideoPlan;
-        summary?: string;
-        code?: string;
-        message?: string;
-      } | null;
-      if (!response.ok) {
-        handleServerAccessRejection(response.status, result);
-        throw new Error(
-          result?.message || `${kind === "image" ? "Image" : "Lexed Reel"} generation failed.`
-        );
+      if (nextStep.status === "active" || nextStep.status === "fallback") {
+        setStreamStatus(`${nextStep.provider}: ${nextStep.label}`);
       }
+    };
 
-      let finalUrl = result?.url ?? "";
-      let mediaSummary = result?.summary;
-
-      if (kind === "video" && result?.kind === "motion-plan" && result.plan) {
-        setStreamStatus("Rendering 720p Lexed Reel frames…");
-        finalUrl = await renderMotionVideoBlob(result.plan, pct => {
+    const finalizeMediaSuccess = async (payload: {
+      url?: string;
+      mimeType?: string;
+      provider?: string;
+      kind?: string;
+      plan?: MotionVideoPlan;
+      summary?: string;
+      steps?: MediaPipelineStep[];
+      storyboard?: { shots?: Array<{ visualPrompt: string; cameraMove: string }> };
+    }) => {
+      let finalUrl = payload.url ?? "";
+      let mediaSummary = payload.summary;
+      if (kind === "video" && payload.kind === "motion-plan" && payload.plan) {
+        setStreamStatus("Rendering Lexed Reel frames…");
+        finalUrl = await renderMotionVideoBlob(payload.plan, pct => {
           setMediaProgress(Math.max(20, pct));
         });
-        mediaSummary = result.plan.summary || result.plan.title;
+        mediaSummary = payload.plan.summary || payload.plan.title;
       }
-
-      if (!finalUrl) throw new Error("The media service returned no playable asset.");
+      if (!finalUrl) throw new Error("The media pipeline returned no playable asset.");
+      if (Array.isArray(payload.steps) && payload.steps.length > 0) {
+        setMediaPipelineSteps(payload.steps);
+      }
       setMediaUrl(finalUrl);
+      setMediaResultKind(kind);
+      setMediaResultMime(payload.mimeType);
+      setMediaResultSummary(mediaSummary);
+      setMediaResultProvider(payload.provider);
+      setMediaStoryboardShots(
+        Array.isArray(payload.storyboard?.shots) ? payload.storyboard?.shots : undefined
+      );
       setMediaProgress(100);
       const elapsed = finishTaskClock();
       appendMessageToConversation(conversationId, {
@@ -2413,8 +3488,8 @@ export default function Home() {
         role: "assistant",
         content:
           mediaSummary ||
-          (kind === "image" ? "Image generation completed." : "Lexed Reel generated."),
-        meta: kind === "video" ? "Lexed Reel" : "Create image",
+          (kind === "image" ? "Image generation completed." : "Galaxe 1 reel generated."),
+        meta: payload.provider || (kind === "video" ? "Galaxe 1 · Lexed Reel" : "Lexed Studio"),
         durationMs: elapsed,
         thinkingTopic: activeTaskTopicRef.current,
         thinkingTrace: thinkingTraceRef.current.length ? [...thinkingTraceRef.current] : undefined,
@@ -2423,6 +3498,83 @@ export default function Home() {
         mediaSummary,
       });
       void snapshotQuery.refetch();
+    };
+
+    try {
+      const response = await fetch("/api/media/stream", {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json", ...(await getAuthHeaders()) },
+        body: JSON.stringify(requestPayload),
+      });
+
+      const contentType = response.headers.get("content-type") || "";
+      if (!response.ok) {
+        const errPayload = (await response.json().catch(() => null)) as {
+          code?: string;
+          message?: string;
+        } | null;
+        handleServerAccessRejection(response.status, errPayload);
+        throw new Error(
+          errPayload?.message ||
+            `${kind === "image" ? "Image" : "Galaxe 1 reel"} generation failed.`
+        );
+      }
+
+      if (contentType.includes("text/event-stream") && response.body) {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let completed = false;
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split("\n\n");
+          buffer = frames.pop() ?? "";
+          for (const frame of frames) {
+            const dataLines = frame
+              .split("\n")
+              .filter(line => line.startsWith("data:"))
+              .map(line => line.slice(5).trim());
+            if (!dataLines.length) continue;
+            const jsonText = dataLines.join("\n");
+            if (!jsonText) continue;
+            let event: Record<string, unknown>;
+            try {
+              event = JSON.parse(jsonText) as Record<string, unknown>;
+            } catch {
+              continue;
+            }
+            if (event.type === "step" && event.step && typeof event.step === "object") {
+              upsertPipelineStep(event.step as MediaPipelineStep);
+            } else if (event.type === "complete") {
+              completed = true;
+              await finalizeMediaSuccess(
+                event as Parameters<typeof finalizeMediaSuccess>[0]
+              );
+            } else if (event.type === "error") {
+              throw new Error(
+                typeof event.message === "string"
+                  ? event.message
+                  : `${kind === "image" ? "Image" : "Galaxe 1 reel"} generation failed.`
+              );
+            }
+          }
+        }
+        if (!completed) {
+          throw new Error("The media stream ended before returning an asset.");
+        }
+      } else {
+        const fallbackJson = (await response.json().catch(() => null)) as Parameters<
+          typeof finalizeMediaSuccess
+        >[0] | null;
+        if (!fallbackJson) {
+          throw new Error(`${kind === "image" ? "Image" : "Galaxe 1 reel"} generation failed.`);
+        }
+        await finalizeMediaSuccess(fallbackJson);
+      }
     } catch (error) {
       finishTaskClock();
       setMediaError(
@@ -2430,6 +3582,7 @@ export default function Home() {
       );
       void snapshotQuery.refetch();
     } finally {
+      setMediaRunning(false);
       setMediaStartedAt(null);
     }
   };
@@ -3021,22 +4174,19 @@ export default function Home() {
             className={`token-pill ${owner ? "owner-token" : hasUltra ? "ultra-token" : hasPro ? "pro-token" : ""}`}
             title={
               owner
-                ? "Unlimited owner tokens"
+                ? "Unlimited owner tokens · Click for Usage & Packs"
                 : !user
                   ? "5 free uses before signing in"
-                  : hasUltra
-                    ? "Lexed Ultra · 18,000 daily token refresh"
-                    : hasPro
-                      ? "Lexed Pro · 6,000 daily token refresh"
-                      : "Daily token balance"
+                  : snapshotQuery.data?.usage
+                    ? `Daily ${snapshotQuery.data.usage.dailyPercentUsed}% used · Weekly ${snapshotQuery.data.usage.weeklyPercentUsed}% used · Click to buy 10K–1M tokens`
+                    : "Usage & Token Store"
             }
             onClick={() => {
-              if (owner) return;
               if (!user && guestUsesRemaining <= 0) {
                 setLoginOpen(true);
                 return;
               }
-              openUpgradeModal();
+              setUsageOpen(true);
             }}
           >
             {owner ? <InfinityIcon size={16} /> : hasPro ? <Crown size={14} /> : <Zap size={14} />}
@@ -3064,13 +4214,33 @@ export default function Home() {
           {user ? (
             <div className="profile-wrap">
               <button className="avatar" title={user.email ?? undefined} onClick={() => setProfileOpen(value => !value)} aria-expanded={profileOpen}>
-                <span className="avatar-initial">{displayName.slice(0, 1).toUpperCase()}</span>
+                {userPhotoUrl ? (
+                  <img
+                    src={userPhotoUrl}
+                    alt={user.name || "User profile"}
+                    referrerPolicy="no-referrer"
+                    onError={() => setAvatarErrorUrl(userPhotoUrl)}
+                  />
+                ) : (
+                  <span className="avatar-initial">{displayName.slice(0, 1).toUpperCase()}</span>
+                )}
               </button>
               <AnimatePresence>
                 {profileOpen && <motion.div className="profile-menu glass-panel" initial={{ opacity: 0, y: -5 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -5 }}>
-                  <div className="profile-identity"><span className="profile-user-mark">{displayName.slice(0, 1).toUpperCase()}</span><span><strong>{user.name || "Lexed user"}</strong><small>{user.email}</small></span></div>
-                  <div className="profile-memory"><div className="profile-memory-heading"><strong>Persistent memory</strong><small>{memoriesQuery.data?.length ?? 0} saved</small></div><div className="memory-add"><input value={memoryDraft} onChange={event => setMemoryDraft(event.target.value)} placeholder="Save a preference…" onKeyDown={event => { if (event.key === "Enter" && memoryDraft.trim()) { event.preventDefault(); saveMemoryMutation.mutate({ content: memoryDraft.trim() }); setMemoryDraft(""); } }} /><button onClick={() => { if (memoryDraft.trim()) { saveMemoryMutation.mutate({ content: memoryDraft.trim() }); setMemoryDraft(""); } }} disabled={!memoryDraft.trim()}>+</button></div>{(memoriesQuery.data ?? []).slice(-4).map(memory => <div className="memory-row" key={memory.id}><span>{memory.content}</span><button onClick={() => deleteMemoryMutation.mutate({ id: memory.id })} aria-label="Delete memory"><Trash2 size={12} /></button></div>)}</div>
-                  <button className="profile-logout" onClick={() => logoutMutation.mutateAsync().then(async () => { await signOutFirebase(); setProfileOpen(false); })} disabled={logoutMutation.isPending}><LogOut size={14} /> {logoutMutation.isPending ? "Logging out…" : "Log out"}</button>
+                  <div className="profile-identity">
+                    {userPhotoUrl ? (
+                      <img
+                        src={userPhotoUrl}
+                        alt={user.name || "User profile"}
+                        referrerPolicy="no-referrer"
+                        onError={() => setAvatarErrorUrl(userPhotoUrl)}
+                      />
+                    ) : (
+                      <span className="profile-user-mark">{displayName.slice(0, 1).toUpperCase()}</span>
+                    )}
+                    <span><strong>{user.name || "Lexed user"}</strong><small>{user.email}</small></span>
+                  </div>
+                  <button className="profile-logout" onClick={() => logoutMutation.mutateAsync().catch(() => undefined).then(async () => { await signOutFirebase(); setLocalSignedIn(false); setUtilityPanel(null); trpcUtils.auth.me.setData(undefined, null); void trpcUtils.auth.me.invalidate(); setProfileOpen(false); })} disabled={logoutMutation.isPending}><LogOut size={14} /> {logoutMutation.isPending ? "Logging out…" : "Log out"}</button>
                 </motion.div>}
               </AnimatePresence>
             </div>
@@ -3102,21 +4272,28 @@ export default function Home() {
               <nav className="sidebar-nav" aria-label="Workspace navigation">
                 <button
                   className={`sidebar-link ${utilityPanel === "connections" ? "active" : ""}`}
-                  onClick={() => setUtilityPanel("connections")}
+                  onClick={openConnectorsPanel}
                 >
                   <Link2 size={15} />
-                  <span>Connections</span>
+                  <span>Connectors</span>
                 </button>
                 <button
                   className={`sidebar-link ${utilityPanel === "plugins" ? "active" : ""}`}
-                  onClick={() => setUtilityPanel("plugins")}
+                  onClick={openPluginsPanel}
                 >
                   <Puzzle size={15} />
                   <span>Plugins</span>
                 </button>
                 <button
                   className={`sidebar-link ${utilityPanel === "settings" ? "active" : ""}`}
-                  onClick={() => setUtilityPanel("settings")}
+                  onClick={() => {
+                    if (!user) {
+                      toast.info("Sign in to access Settings.");
+                      startLogin();
+                      return;
+                    }
+                    setUtilityPanel("settings");
+                  }}
                 >
                   <Settings2 size={15} />
                   <span>Settings</span>
@@ -3152,6 +4329,60 @@ export default function Home() {
                   )}
                 </button>
               </nav>
+              <div className="sidebar-section sidebar-skills-section">
+                <div className="section-label">
+                  <span>Skills</span>
+                  <button
+                    type="button"
+                    className="tiny-action"
+                    onClick={() => {
+                      if (!user) {
+                        toast.info("Sign in to create custom skills.");
+                        startLogin();
+                        return;
+                      }
+                      setSkillModalOpen(true);
+                    }}
+                    aria-label="Create custom skill"
+                  >
+                    <Plus size={12} /> New skill
+                  </button>
+                </div>
+                <div className="sidebar-skills-list">
+                  {skillsList.map(skill => {
+                    const selected = activeSkill?.id === skill.id;
+                    return (
+                      <div key={skill.id} className={`sidebar-skill-row ${selected ? "active" : ""}`}>
+                        <button
+                          type="button"
+                          className="sidebar-skill-btn"
+                          title={skill.description}
+                          onClick={() => {
+                            setActiveSkill(prev => (prev?.id === skill.id ? null : skill));
+                            window.requestAnimationFrame(() => composerRef.current?.focus());
+                          }}
+                        >
+                          <WandSparkles size={13} />
+                          <span className="sidebar-skill-copy">
+                            <strong>/{skill.slug} · {skill.name}</strong>
+                            <small>{skill.description}</small>
+                          </span>
+                        </button>
+                        {!skill.isBuiltIn && (
+                          <button
+                            type="button"
+                            className="sidebar-skill-del"
+                            aria-label={`Delete ${skill.name} skill`}
+                            onClick={() => deleteSkillMutation.mutate({ id: skill.id })}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
               <div className="sidebar-section">
                 <div className="section-label">
                   <span>Chats</span>
@@ -3323,26 +4554,28 @@ export default function Home() {
           </div>
 
           <div className="conversation-canvas">
-            <div className="welcome-block">
-              <div className="eyebrow">
-                <span className="eyebrow-line" />{" "}
-                {user
-                  ? `Good to see you, ${displayName}`
-                  : "A clearer way to think"}{" "}
-                <span className="eyebrow-line" />
+            {activeTool !== "image" && activeTool !== "video" && (
+              <div className="welcome-block">
+                <div className="eyebrow">
+                  <span className="eyebrow-line" />{" "}
+                  {user
+                    ? `Good to see you, ${displayName}`
+                    : "A clearer way to think"}{" "}
+                  <span className="eyebrow-line" />
+                </div>
+                <h1>
+                  Hello, <em>{user ? displayName : "there"}</em>
+                  <span className="headline-dot">.</span>
+                </h1>
+                <p>Make the hard part legible.</p>
+                {!user && (
+                  <button className="connect-note" onClick={() => startLogin()}>
+                    <LockKeyhole size={13} /> Sign in to sync your account{" "}
+                    <ArrowUp size={13} className="arrow-up" />
+                  </button>
+                )}
               </div>
-              <h1>
-                Hello, <em>{user ? displayName : "there"}</em>
-                <span className="headline-dot">.</span>
-              </h1>
-              <p>Make the hard part legible.</p>
-              {!user && (
-                <button className="connect-note" onClick={() => startLogin()}>
-                  <LockKeyhole size={13} /> Sign in to sync your account{" "}
-                  <ArrowUp size={13} className="arrow-up" />
-                </button>
-              )}
-            </div>
+            )}
 
             <section className="message-stack">
               {activeConversation.messages.map(message => (
@@ -3366,6 +4599,11 @@ export default function Home() {
                           }
                           aria-expanded={Boolean(expandedThinkingIds[message.id])}
                         >
+                          {message.pluginToolkit && (
+                            <span className="thinking-plugin-icon" title={formatToolkitLabel(message.pluginToolkit)}>
+                              <IntegrationIcon slug={message.pluginToolkit} size={14} />
+                            </span>
+                          )}
                           <span className="gemini-thinking-label">
                             Thought for <time className="tabular-nums">{formatTaskDuration(message.durationMs)}</time>
                           </span>
@@ -3407,6 +4645,10 @@ export default function Home() {
                         isActiveHost={activeVmMessageId === message.id}
                         isThinking={isThinking && activeVmMessageId === message.id}
                         activeKeys={activeVmMessageId === message.id ? vmActiveKeys : []}
+                        vmCursor={activeVmMessageId === message.id ? vmCursor : null}
+                        pendingTakeover={activeVmMessageId === message.id ? pendingTakeover : null}
+                        takeoverSubmitting={takeoverSubmitting}
+                        onSubmitTakeover={handleCompleteTakeover}
                         buildSrcDoc={canvasPreviewSrcDoc}
                         frameRef={vmFrameRef}
                         onFrameLoad={() => {
@@ -3460,46 +4702,113 @@ export default function Home() {
                           </div>
                         )}
                         {message.role === "assistant" ? (
-                          message.context === "canvas" ? <span>Canvas artifact generated or updated in the editor.</span> : <Streamdown>{message.content}</Streamdown>
+                          message.context === "canvas" ? (
+                            <span>Canvas artifact generated or updated in the editor.</span>
+                          ) : (
+                            <Streamdown>{message.content}</Streamdown>
+                          )
                         ) : (
                           message.content ? <div>{message.content}</div> : null
                         )}
+                        {message.role === "assistant" && (() => {
+                          const artifact = extractChatArtifact(message);
+                          if (!artifact) return null;
+                          return (
+                            <ChatArtifactCard
+                              artifact={artifact}
+                              buildSrcDoc={canvasPreviewSrcDoc}
+                              onOpenInCanvas={html => {
+                                if (!guardFeatureSwitch("canvas", { initialCanvasHtml: html })) return;
+                                replaceCanvasCode(html);
+                                setActiveTool("canvas");
+                              }}
+                            />
+                          );
+                        })()}
                         {message.mediaUrl && message.mediaKind === "video" && (
                           <div className="message-media-card">
-                            <video
-                              className="generated-media"
-                              src={message.mediaUrl}
-                              controls
-                              playsInline
-                              loop
-                            />
+                            <div className="studio-output-brand">
+                              <span className="studio-galaxe-mini-badge">
+                                <img src={GALAXE_LOGO_URL} alt="Galaxe 1" />
+                              </span>
+                              <span>Galaxe 1 · Lexed Reel</span>
+                            </div>
+                            {message.mediaUrl.startsWith("data:image/gif") ? (
+                              <img
+                                className="generated-media"
+                                src={message.mediaUrl}
+                                alt={message.mediaSummary || "Generated GIF by Galaxe 1"}
+                              />
+                            ) : (
+                              <video
+                                className="generated-media"
+                                src={message.mediaUrl}
+                                controls
+                                playsInline
+                                loop
+                              />
+                            )}
                             <a
                               className="media-download-link"
                               href={message.mediaUrl}
                               download={
-                                message.mediaUrl.startsWith("data:video/mp4")
-                                  ? "lexed-video.mp4"
-                                  : "lexed-video.webm"
+                                message.mediaUrl.startsWith("data:image/gif")
+                                  ? "galaxe-1-reel.gif"
+                                  : message.mediaUrl.startsWith("data:video/mp4")
+                                    ? "galaxe-1-reel.mp4"
+                                    : "galaxe-1-reel.webm"
                               }
                             >
                               <Download size={13} />{" "}
-                              {message.mediaUrl.startsWith("data:video/mp4")
-                                ? "Download MP4"
-                                : "Download WebM"}
+                              {message.mediaUrl.startsWith("data:image/gif")
+                                ? "Download GIF"
+                                : message.mediaUrl.startsWith("data:video/mp4")
+                                  ? "Download MP4"
+                                  : "Download WebM"}
                             </a>
                           </div>
                         )}
                         {message.mediaUrl && message.mediaKind === "image" && (
                           <div className="message-media-card">
+                            <div className="studio-output-brand">
+                              <span className="studio-galaxe-mini-badge">
+                                <img src={GALAXE_LOGO_URL} alt="Galaxe 1" />
+                              </span>
+                              <span>Galaxe 1 · Studio Image</span>
+                            </div>
                             <img
                               className="generated-media"
                               src={message.mediaUrl}
-                              alt="Generated by Lexed"
+                              alt="Generated by Galaxe 1"
                             />
                           </div>
                         )}
                       </div>
                     )}
+                    {message.role === "assistant" &&
+                      message.pendingActions &&
+                      message.pendingActions.length > 0 && (
+                        <div className="message-pending-actions">
+                          {message.pendingActions.map(action => (
+                            <ActionConfirmCard
+                              key={action.id}
+                              action={action}
+                              onUpdated={updated =>
+                                updateConversationMessage(activeConversation.id, message.id, msg => ({
+                                  ...msg,
+                                  pendingActions: (msg.pendingActions ?? []).map(a =>
+                                    a.id === updated.id ? updated : a
+                                  ),
+                                }))
+                              }
+                              onEditInChat={seedPrompt => {
+                                setComposer(seedPrompt);
+                                window.requestAnimationFrame(() => composerRef.current?.focus());
+                              }}
+                            />
+                          ))}
+                        </div>
+                      )}
                     {message.role === "assistant" && (message.continuable || message.content.trim()) && (
                       <div className="message-footer-actions">
                         {message.continuable && (
@@ -3565,6 +4874,11 @@ export default function Home() {
                           onClick={() => setActiveThinkingExpanded(prev => !prev)}
                           aria-expanded={activeThinkingExpanded}
                         >
+                          {thinkingPlugin?.toolkit && (
+                            <span className="thinking-plugin-icon" title={thinkingPlugin.label}>
+                              <IntegrationIcon slug={thinkingPlugin.toolkit} size={15} />
+                            </span>
+                          )}
                           <span className="chatgpt-thinking-text">
                             {formatThinkingPhaseLabel(streamStatus || thinkingPhrase, activeTaskTopic)}
                           </span>
@@ -3723,87 +5037,76 @@ export default function Home() {
                 </motion.section>
               )}
               {activeTool === "image" && (
-                <motion.section
-                  initial={{ opacity: 0, y: 10 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: 10 }}
-                  className="inline-workspace media-workspace glass-panel"
-                >
-                  <div className="workspace-heading">
-                    <div>
-                      <span className="workspace-kicker">
-                        <ImageIcon size={13} /> Create Image
-                      </span>
-                      <h3>Visual mode is armed</h3>
-                    </div>
-                    <button
-                      className="glass-icon small"
-                      onClick={() => setActiveTool(null)}
-                    >
-                      <X size={15} />
-                    </button>
-                  </div>
-                  <div className="media-placeholder">
-                    {isThinking && activeTool === "image" && <div className="media-progress"><div className="media-progress-top"><span>Generating image</span><time>{Math.floor(mediaElapsed / 60)}:{String(mediaElapsed % 60).padStart(2, "0")}</time></div><div className="media-progress-track"><span style={{ width: `${mediaProgress}%` }} /></div></div>}
-                    {mediaUrl && activeTool === "image" ? <img className="generated-media" src={mediaUrl} alt="Generated by Lexed" /> : <>
-                      <div className="placeholder-orb"><WandSparkles size={24} /></div>
-                      <p>{mediaError || "Describe an image in the composer, then press send."}</p>
-                      <span>{mediaError ? "Retry with a shorter prompt" : "Free AI image synthesis"}</span>
-                    </>}
-                  </div>
-                </motion.section>
+                <LiquidGlassImageStudio
+                  prompt={mediaStudioPrompt}
+                  onPromptChange={setMediaStudioPrompt}
+                  getAuthHeaders={getAuthHeaders}
+                  liveChat={liveChat}
+                  liveListening={liveListening}
+                  liveError={liveError}
+                  onToggleLiveChat={() => void startLiveChat()}
+                  onClose={() => setActiveTool(null)}
+                  onResultCommitted={({ prompt: studioPrompt, outputUrl, summary, model: studioModel }) => {
+                    appendMessageToConversation(activeConversationId, {
+                      id: crypto.randomUUID(),
+                      role: "assistant",
+                      content: summary || studioPrompt,
+                      meta: studioModel,
+                      mediaUrl: outputUrl,
+                      mediaKind: "image",
+                      mediaSummary: summary,
+                    });
+                    void snapshotQuery.refetch();
+                  }}
+                />
               )}
               {activeTool === "video" && (
-                <motion.section
-                  initial={{ opacity: 0, y: 10 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: 10 }}
-                  className="inline-workspace media-workspace glass-panel"
-                >
-                  <div className="workspace-heading">
-                    <div>
-                      <span className="workspace-kicker">
-                        <Video size={13} /> Lexed Reel
-                      </span>
-                      <h3>Lexed Reel Studio is armed</h3>
-                    </div>
-                    <button
-                      className="glass-icon small"
-                      onClick={() => setActiveTool(null)}
-                    >
-                      <X size={15} />
-                    </button>
-                  </div>
-                  <div className="media-placeholder">
-                    {isThinking && activeTool === "video" && <div className="media-progress"><div className="media-progress-top"><span>{streamStatus || "Rendering Lexed Reel"}</span><time>{Math.floor(mediaElapsed / 60)}:{String(mediaElapsed % 60).padStart(2, "0")}</time></div><div className="media-progress-track"><span style={{ width: `${mediaProgress}%` }} /></div></div>}
-                    {mediaUrl && activeTool === "video" ? (
-                      <div className="media-result-wrap">
-                        <video className="generated-media" src={mediaUrl} controls playsInline loop />
-                        <a
-                          className="media-download-link"
-                          href={mediaUrl}
-                          download={
-                            mediaUrl.startsWith("data:video/mp4")
-                              ? "lexed-reel.mp4"
-                              : "lexed-reel.webm"
-                          }
-                        >
-                          <Download size={13} />{" "}
-                          {mediaUrl.startsWith("data:video/mp4")
-                            ? "Download MP4"
-                            : "Download WebM"}
-                        </a>
-                      </div>
-                    ) : <>
-                      <div className="placeholder-orb coral"><Play size={22} /></div>
-                      <p>{mediaError || "Describe a scene, ad spot, or presenter prompt for Lexed Reel."}</p>
-                      <span>{mediaError ? "Retry with another scene prompt" : "Multi-shot AI keyframes, presenter & 720p cinema render"}</span>
-                    </>}
-                  </div>
-                </motion.section>
+                <MediaStudioWorkspace
+                  kind="video"
+                  prompt={mediaStudioPrompt}
+                  onPromptChange={setMediaStudioPrompt}
+                  aspectRatio={mediaAspectRatio}
+                  onAspectRatioChange={setMediaAspectRatio}
+                  format={mediaFormat}
+                  onFormatChange={setMediaFormat}
+                  stylePreset={mediaStyle}
+                  onStylePresetChange={setMediaStyle}
+                  referenceImage={mediaRefImage}
+                  onReferenceImageChange={setMediaRefImage}
+                  isGenerating={mediaRunning}
+                  elapsedSec={mediaElapsed}
+                  progress={mediaProgress}
+                  steps={
+                    mediaResultKind === "video" || mediaRunning ? mediaPipelineSteps : []
+                  }
+                  resultUrl={mediaResultKind === "video" ? mediaUrl : null}
+                  resultMimeType={mediaResultKind === "video" ? mediaResultMime : undefined}
+                  resultSummary={mediaResultKind === "video" ? mediaResultSummary : undefined}
+                  resultProvider={mediaResultKind === "video" ? mediaResultProvider : undefined}
+                  storyboardShots={
+                    mediaResultKind === "video" ? mediaStoryboardShots : undefined
+                  }
+                  errorMessage={mediaResultKind === "video" ? mediaError : ""}
+                  onGenerate={overridePrompt => {
+                    const promptToRun = (overridePrompt ?? mediaStudioPrompt).trim();
+                    if (!promptToRun || mediaRunning) return;
+                    void runMedia(promptToRun, "video", activeConversationId, {
+                      aspectRatio: mediaAspectRatio,
+                      format: mediaFormat,
+                      style: mediaStyle,
+                      referenceImage: mediaRefImage,
+                    });
+                  }}
+                  onClose={() => setActiveTool(null)}
+                  liveChat={liveChat}
+                  liveListening={liveListening}
+                  liveError={liveError}
+                  onToggleLiveChat={() => void startLiveChat()}
+                />
               )}
             </AnimatePresence>
 
+            {activeTool !== "image" && activeTool !== "video" && (
             <div
               ref={composerDockRef}
               className="composer-dock"
@@ -3821,7 +5124,16 @@ export default function Home() {
                 <div className="composer-pills-row">
                   {activeTool && activeTool !== "upload" && activeTool !== "agent" && !agentMode && (
                     <div className="active-mode-pill">
-                      <span className={`mode-dot ${activeTool}`} />
+                      {(activeTool as ToolId) === "image" || (activeTool as ToolId) === "video" ? (
+                        <img
+                          src={GALAXE_LOGO_URL}
+                          alt="Galaxe 1"
+                          className="mode-galaxe-icon"
+                          referrerPolicy="no-referrer"
+                        />
+                      ) : (
+                        <span className={`mode-dot ${activeTool}`} />
+                      )}
                       <span>{TOOLS.find(tool => tool.id === activeTool)?.label}</span>
                       {activeTool === "code" && <span className="pro-inline-tag">Pro</span>}
                       <button
@@ -3839,6 +5151,7 @@ export default function Home() {
                     <div className="agent-mode-pill glass-panel">
                       <BrainCircuit size={12} />
                       <span>Agent Mode</span>
+                      <span className="pro-inline-tag ultra-inline-tag">Ultra</span>
                       <button
                         type="button"
                         onClick={() => setAgentMode(false)}
@@ -3877,6 +5190,42 @@ export default function Home() {
                   </AnimatePresence>
                 </div>
               )}
+              {activeSkill && (
+                <div className="skill-active-bar" data-testid="active-skill-bar">
+                  <WandSparkles size={13} />
+                  <strong>/{activeSkill.slug} · {activeSkill.name}</strong>
+                  <span className="skill-active-desc">{activeSkill.description}</span>
+                  <button
+                    type="button"
+                    className="skill-active-clear"
+                    onClick={() => setActiveSkill(null)}
+                    aria-label={`Remove ${activeSkill.name} skill`}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              )}
+              {composer.startsWith("/") &&
+                filterSkillSuggestions(composer, skillsList).length > 0 && (
+                  <div className="skill-slash-popover glass-panel" role="listbox" aria-label="Slash skills">
+                    {filterSkillSuggestions(composer, skillsList).map(skill => (
+                      <button
+                        key={skill.id}
+                        type="button"
+                        role="option"
+                        className="skill-slash-option"
+                        onClick={() => {
+                          setActiveSkill(skill);
+                          setComposer("");
+                          window.requestAnimationFrame(() => composerRef.current?.focus());
+                        }}
+                      >
+                        <strong>/{skill.slug}</strong>
+                        <span>{skill.name} — {skill.description}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
               <div className="composer glass-panel">
                 <div className="composer-selectors">
                   <div className="composer-selector" ref={modelSelectorRef}>
@@ -3916,7 +5265,11 @@ export default function Home() {
                             <span className="option-copy">
                               <span className="option-title-row">
                                 <strong>{item.name}</strong>
-                                {item.pro && <span className="pro-inline-tag">Pro</span>}
+                                {item.ultra ? (
+                                  <span className="pro-inline-tag ultra-inline-tag">Ultra</span>
+                                ) : item.pro ? (
+                                  <span className="pro-inline-tag">Pro</span>
+                                ) : null}
                               </span>
                               <small>{item.note}</small>
                             </span>
@@ -3929,7 +5282,7 @@ export default function Home() {
                         </button>
                         <AnimatePresence>
                           {thinkingOpen && <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: "auto" }} exit={{ opacity: 0, height: 0 }} className="thinking-options">
-                            {THINKING.map(item => <button key={item.id} className={`thinking-option ${item.id === thinking ? "selected" : ""}`} onClick={() => { setThinking(item.id); setThinkingOpen(false); }}><span><strong>{item.id} {item.cost}</strong><small>{item.detail}</small></span>{item.id === thinking && <Check size={14} aria-label="Active thinking level" />}</button>)}
+                            {THINKING.map(item => <button key={item.id} className={`thinking-option ${item.id === thinking ? "selected" : ""}`} onClick={() => { setThinking(item.id); void saveFirestorePreferences({ defaultThinkingTier: item.id }); setThinkingOpen(false); }}><span><strong>{item.id} {item.cost}</strong><small>{item.detail}</small></span>{item.id === thinking && <Check size={14} aria-label="Active thinking level" />}</button>)}
                           </motion.div>}
                         </AnimatePresence>
                       </motion.div>}
@@ -3950,6 +5303,10 @@ export default function Home() {
                     const value = event.target.value;
                     if (/^\/agent\s+/i.test(value)) {
                       const cleanPrompt = value.replace(/^\/agent\s+/i, "");
+                      if (!guardProAccess({ feature: "agent" })) {
+                        setComposer(cleanPrompt);
+                        return;
+                      }
                       if (!guardFeatureSwitch("agent", { pendingPrompt: cleanPrompt })) {
                         setComposer(cleanPrompt);
                         return;
@@ -3974,6 +5331,12 @@ export default function Home() {
                       setComposer(cleanPrompt);
                       return;
                     }
+                    const skillMatch = matchLeadingSkillTrigger(value, skillsList);
+                    if (skillMatch) {
+                      setActiveSkill(skillMatch.skill);
+                      setComposer(skillMatch.remainder);
+                      return;
+                    }
                     setComposer(value);
                   }}
                   onKeyDown={event => {
@@ -3995,7 +5358,7 @@ export default function Home() {
                       void onFile(pastedFiles);
                     }
                   }}
-                  placeholder={activeTool === "code" ? "Describe the app, 3D scene, or repository to build…" : "Ask Lexed anything…"}
+                  placeholder={activeTool === "code" ? "Describe the app, 3D scene, or repository to build…" : activeSkill ? `Write your prompt for ${activeSkill.name}…` : "Ask Lexed anything…"}
                   rows={1}
                 />
                 <div className="composer-actions">
@@ -4046,7 +5409,10 @@ export default function Home() {
                             <Icon size={16} />
                           </span>
                           <span>
-                            <strong>{tool.label}</strong>
+                            <strong>
+                              {tool.label}{" "}
+                              {tool.id === "agent" && <span className="pro-inline-tag ultra-inline-tag">Ultra</span>}
+                            </strong>
                             <small>{tool.description}</small>
                           </span>
                           {selected ? (
@@ -4083,6 +5449,7 @@ export default function Home() {
                 </span>
               </div>
             </div>
+            )}
           </div>
         </main>
       </div>
@@ -4172,6 +5539,16 @@ export default function Home() {
             )}
 
             <div className="live-mode-stage">
+              {liveVideoSource !== "none" && liveVideoStream && (
+                <div className="live-vision-preview">
+                  <video ref={liveVideoPreviewRef} autoPlay muted playsInline />
+                  <span>
+                    {liveVideoSource === "screen"
+                      ? "Screen share · 1 FPS delta-filtered"
+                      : "Camera vision · 1 FPS delta-filtered"}
+                  </span>
+                </div>
+              )}
               {tavusSession?.conversationUrl ? (
                 <div className="live-tavus-frame-wrap">
                   <iframe
@@ -4218,7 +5595,16 @@ export default function Home() {
                   const txt = liveDraft.trim();
                   if (!txt || isThinking) return;
                   setLiveDraft("");
-                  void handleSend(txt);
+                  if (liveVisionClientRef.current) {
+                    appendMessageToConversation(activeConversation.id, {
+                      id: crypto.randomUUID(),
+                      role: "user",
+                      content: txt,
+                    });
+                    liveVisionClientRef.current.sendTextTurn(txt);
+                  } else {
+                    void handleSend(txt);
+                  }
                 }}
               >
                 <input
@@ -4237,6 +5623,24 @@ export default function Home() {
             <div className="live-dock" role="toolbar" aria-label="Live chat controls">
               <button
                 type="button"
+                className={`live-dock-btn ${liveVideoSource === "camera" ? "active" : ""}`}
+                onClick={() => void toggleLiveVideoFeed("camera")}
+                aria-label={liveVideoSource === "camera" ? "Stop camera feed" : "Share camera with Lexed Live"}
+                aria-pressed={liveVideoSource === "camera"}
+              >
+                <Camera size={22} />
+              </button>
+              <button
+                type="button"
+                className={`live-dock-btn ${liveVideoSource === "screen" ? "active" : ""}`}
+                onClick={() => void toggleLiveVideoFeed("screen")}
+                aria-label={liveVideoSource === "screen" ? "Stop screen share" : "Share screen with Lexed Live"}
+                aria-pressed={liveVideoSource === "screen"}
+              >
+                <MonitorUp size={22} />
+              </button>
+              <button
+                type="button"
                 className={`live-dock-btn ${tavusSession ? "active" : ""}`}
                 onClick={() => void startTavusAvatar()}
                 disabled={tavusLoading}
@@ -4253,6 +5657,18 @@ export default function Home() {
                 aria-pressed={micRecording}
               >
                 {micRecording ? <MicOff size={22} /> : <Mic size={22} />}
+              </button>
+              <button
+                type="button"
+                className="live-dock-btn live-voice-rotate-btn"
+                onClick={rotateLiveVoice}
+                aria-label={`Rotate voice (${resolveVoiceProfile(liveVoice).name} · ${resolveVoiceProfile(liveVoice).tone})`}
+                title={`Voice: ${resolveVoiceProfile(liveVoice).name} (${resolveVoiceProfile(liveVoice).tone}) — click to rotate`}
+              >
+                <RefreshCw size={18} />
+                <span className="lexed-voice-bar-pill">
+                  {resolveVoiceProfile(liveVoice).name}
+                </span>
               </button>
               <button
                 type="button"
@@ -4296,11 +5712,21 @@ export default function Home() {
               onClick={event => event.stopPropagation()}
             >
               <SettingsDrawer
-                onClose={() => setUtilityPanel(null)}
+                onClose={() => {
+                  setUtilityPanel(null);
+                  setSettingsInitialTab("personalization");
+                }}
+                initialTab={settingsInitialTab}
                 model={model}
-                onChangeModel={value => setModel(value as ModelName)}
+                onChangeModel={value => {
+                  setModel(value as ModelName);
+                  void saveFirestorePreferences({ defaultModel: value });
+                }}
                 thinking={thinking}
-                onChangeThinking={value => setThinking(value as ThinkingName)}
+                onChangeThinking={value => {
+                  setThinking(value as ThinkingName);
+                  void saveFirestorePreferences({ defaultThinkingTier: value });
+                }}
                 models={MODELS}
                 thinkingModes={THINKING}
                 conversations={conversations.map(c => ({
@@ -4318,6 +5744,7 @@ export default function Home() {
                 planTier={planTier}
                 hasPro={hasPro}
                 hasUltra={hasUltra}
+                stripeConfigured={Boolean(snapshotQuery.data?.stripeConfigured)}
                 isGuest={!user}
                 onOpenUpgrade={openUpgradeModal}
                 onOpenLogin={() => startLogin()}
@@ -4328,33 +5755,308 @@ export default function Home() {
       </AnimatePresence>
 
       <AnimatePresence>
-        {(utilityPanel === "plugins" || utilityPanel === "connections") && (
+        {Boolean(user) && (utilityPanel === "plugins" || utilityPanel === "connections") && (
           <motion.div className="utility-backdrop" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={() => setUtilityPanel(null)}>
             <motion.aside
-              className={`utility-drawer ${utilityPanel === "plugins" ? "plugins-glass" : ""}`}
+              className="utility-drawer plugins-glass connections-matte"
               initial={{ x: 420 }}
               animate={{ x: 0 }}
               exit={{ x: 420 }}
               onClick={event => event.stopPropagation()}
             >
               <div className="drawer-header">
-                <div><span className="workspace-kicker"><Settings2 size={13} /> Lexed workspace</span><h3>{utilityPanel === "plugins" ? "Plugins" : "Connections"}</h3></div>
+                <div><span className="workspace-kicker"><Settings2 size={13} /> Lexed workspace</span><h3>{utilityPanel === "plugins" ? "Plugins" : "Connectors"}</h3></div>
                 <button className="glass-icon small" onClick={() => setUtilityPanel(null)} aria-label="Close panel"><X size={15} /></button>
               </div>
-              {utilityPanel === "plugins" && <div className="utility-content">
-                <p className="utility-note">Browse workspace plugins and open their secure authorization flow. Connection approval happens on the provider's hosted page.</p>
-                <input className="utility-search" value={pluginSearch} onChange={event => setPluginSearch(event.target.value)} placeholder="Search plugins…" />
-                {toolkitQuery.isLoading && <div className="mcp-empty">Loading plugin catalog…</div>}
-                {toolkitQuery.error && <div className="mcp-error">{composioErrorMessage(toolkitQuery.error)}</div>}
-                {(toolkitQuery.data ?? []).map(toolkit => <div className="plugin-card" key={toolkit.slug}>{toolkit.logo ? <img src={toolkit.logo} alt="" /> : <Puzzle size={16} />}<span><strong>{toolkit.name}</strong><small>{toolkit.toolCount} tools · {toolkit.description || toolkit.app}</small></span><button className="tiny-action" disabled={composioConnectMutation.isPending} onClick={() => { composioConnectMutation.mutate({ toolkitSlug: toolkit.slug }, { onSuccess: result => window.location.assign(result.redirectUrl) }); }}>{toolkit.requiresAuth ? "Connect" : "Open"}</button></div>)}
-                {composioConnectMutation.error && <div className="mcp-error">{composioErrorMessage(composioConnectMutation.error)}</div>}
+              {utilityPanel === "plugins" && Boolean(user) && <div className="utility-content">
+                <p className="utility-note">Connect services directly using the data and email you have already provided in Lexed upon agreeing to the Terms of Service.</p>
+                {connectorsSummaryQuery.data && (
+                  <div className="tos-consent-card">
+                    <div className="tos-consent-head">
+                      <strong>{connectorsSummaryQuery.data.termsAccepted ? "Terms of Service agreed" : "Terms of Service consent"}</strong>
+                      <span>{connectorsSummaryQuery.data.userIdentity.email || connectorsSummaryQuery.data.userIdentity.name}</span>
+                    </div>
+                    <p>{connectorsSummaryQuery.data.termsSummary}</p>
+                  </div>
+                )}
+                <input className="utility-search" value={pluginSearch} onChange={event => setPluginSearch(event.target.value)} placeholder="Search services…" aria-label="Search services" />
+                {connectorsSummaryQuery.isLoading && <div className="mcp-empty">Loading service catalog…</div>}
+                {connectorsSummaryQuery.error && <div className="mcp-error">{connectorsSummaryQuery.error.message}</div>}
+                {(connectorsSummaryQuery.data?.catalog ?? [])
+                  .filter(item => {
+                    const q = pluginSearch.trim().toLowerCase();
+                    if (!q) return true;
+                    return (
+                      item.name.toLowerCase().includes(q) ||
+                      item.category.toLowerCase().includes(q) ||
+                      item.description.toLowerCase().includes(q)
+                    );
+                  })
+                  .map(item => (
+                    <div className="plugin-card" key={item.slug}>
+                      <div className="plugin-card-icon">
+                        <IntegrationIcon slug={item.slug} name={item.name} size={20} />
+                      </div>
+                      <span>
+                        <strong>{item.name}</strong>
+                        <small>{item.toolCount} tools · {item.dataSignalReason}</small>
+                      </span>
+                      <button
+                        type="button"
+                        className="tiny-action"
+                        onClick={() =>
+                          startPluginConnect({
+                            slug: item.slug,
+                            name: item.name,
+                            description: item.description,
+                            toolCount: item.toolCount,
+                            suggestedHandle: item.suggestedHandle,
+                            dataSignalReason: item.dataSignalReason,
+                            dataSignals: item.dataSignals,
+                            source: "plugins",
+                          })
+                        }
+                      >
+                        {item.connected ? "Connected" : "Connect"}
+                      </button>
+                    </div>
+                  ))}
               </div>}
-              {utilityPanel === "connections" && <div className="utility-content">
-                <div className="utility-section"><div className="connection-heading"><h4>Your connected accounts</h4><button className="tiny-action" onClick={() => setUtilityPanel("plugins")}>Browse plugins</button></div>
-                  {composioAccountsQuery.isLoading && <div className="mcp-empty">Loading connections…</div>}
-                  {composioAccountsQuery.error && <div className="mcp-error">{composioErrorMessage(composioAccountsQuery.error)}</div>}
-                  {(composioAccountsQuery.data ?? []).map(account => <div className="provider-status-row" key={account.id}><span><strong>{account.alias || account.toolkit}</strong><small>{account.toolkit} · {account.id.slice(0, 10)}</small></span><span className={`route-status ${account.status === "ACTIVE" ? "active" : ""}`}><i />{account.status}</span></div>)}
-                  {!composioAccountsQuery.isLoading && !composioAccountsQuery.error && (composioAccountsQuery.data ?? []).length === 0 && <div className="mcp-empty">No connected accounts yet. Choose a plugin to connect one.</div>}
+              {utilityPanel === "connections" && Boolean(user) && <div className="utility-content">
+                {connectorsSummaryQuery.data && (
+                  <div className="tos-consent-card">
+                    <div className="tos-consent-head">
+                      <strong>
+                        {connectorsSummaryQuery.data.termsAccepted
+                          ? "Synced with your Lexed data"
+                          : "Connect with your account data"}
+                      </strong>
+                      <span>{connectorsSummaryQuery.data.docsCount} workspace docs</span>
+                    </div>
+                    <p>{connectorsSummaryQuery.data.termsSummary}</p>
+                    {!connectorsSummaryQuery.data.termsAccepted && (
+                      <button
+                        type="button"
+                        className="lexed-white-cta"
+                        onClick={() =>
+                          void connectorsConnectMutation.mutateAsync({
+                            toolkitSlugs: ["docs", "gmail", "googledrive"],
+                            acceptTerms: true,
+                          })
+                        }
+                        disabled={connectorsConnectMutation.isPending}
+                      >
+                        Agree to Terms &amp; Auto-Connect My Data
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <div className="utility-section">
+                  <div className="connection-heading">
+                    <h4>Your connected accounts</h4>
+                    <button type="button" className="tiny-action" onClick={openPluginsPanel}>Browse services</button>
+                  </div>
+                  {connectorsSummaryQuery.isLoading && <div className="mcp-empty">Loading connectors…</div>}
+                  {connectorsSummaryQuery.error && <div className="mcp-error">{connectorsSummaryQuery.error.message}</div>}
+                  {(connectorsSummaryQuery.data?.accounts ?? []).map(account => (
+                    <div className="connection-account-card" key={account.id}>
+                      <div className="connection-account-icon">
+                        <IntegrationIcon slug={account.toolkit} name={account.name} size={20} />
+                      </div>
+                      <span className="connection-account-info">
+                        <strong>{account.alias || account.name}</strong>
+                        <small>{formatToolkitLabel(account.toolkit)} · Terms-of-Service sync</small>
+                      </span>
+                      <span className={`route-status ${account.status === "ACTIVE" ? "active" : ""}`}>
+                        <i />{account.status}
+                      </span>
+                      <button
+                        type="button"
+                        className="tiny-action danger"
+                        disabled={connectorsDisconnectMutation.isPending}
+                        onClick={() =>
+                          connectorsDisconnectMutation.mutate({ accountIdOrSlug: account.id })
+                        }
+                        aria-label={`Disconnect ${formatToolkitLabel(account.toolkit)}`}
+                      >
+                        Disconnect
+                      </button>
+                    </div>
+                  ))}
+                  {!connectorsSummaryQuery.isLoading && !connectorsSummaryQuery.error && (connectorsSummaryQuery.data?.accounts ?? []).length === 0 && (
+                    <div className="mcp-empty">No connected services yet. Select any suggested app below to connect using your Lexed data.</div>
+                  )}
+                </div>
+
+                <div className="utility-section">
+                  <div className="connection-heading">
+                    <h4>Custom MCP Servers</h4>
+                    <button
+                      type="button"
+                      className="tiny-action"
+                      onClick={() => {
+                        if (!user) {
+                          toast.info("Sign in to add custom MCP servers.");
+                          startLogin();
+                          return;
+                        }
+                        setMcpError("");
+                        setShowMcpAdd(v => !v);
+                      }}
+                    >
+                      <Plus size={12} /> Add MCP
+                    </button>
+                  </div>
+                  {showMcpAdd && user && (
+                    <form
+                      className="vault-form"
+                      onSubmit={event => {
+                        event.preventDefault();
+                        setMcpError("");
+                        mcpAddMutation.mutate(mcpDraft);
+                      }}
+                    >
+                      <input
+                        value={mcpDraft.name}
+                        onChange={event => setMcpDraft(v => ({ ...v, name: event.target.value }))}
+                        placeholder="Connector name"
+                        required
+                        maxLength={120}
+                      />
+                      <input
+                        value={mcpDraft.endpoint}
+                        onChange={event => setMcpDraft(v => ({ ...v, endpoint: event.target.value }))}
+                        placeholder="https://mcp.example.com/mcp"
+                        type="url"
+                        required
+                        maxLength={512}
+                      />
+                      <select
+                        value={mcpDraft.transport}
+                        onChange={event => setMcpDraft(v => ({ ...v, transport: event.target.value as "http" | "sse" }))}
+                        aria-label="MCP transport"
+                      >
+                        <option value="http">Streamable HTTP (SSE fallback)</option>
+                        <option value="sse">SSE</option>
+                      </select>
+                      <textarea
+                        value={mcpDraft.authHeaders}
+                        onChange={event => setMcpDraft(v => ({ ...v, authHeaders: event.target.value }))}
+                        placeholder={'Auth headers JSON, e.g. {"Authorization":"Bearer …"}'}
+                        rows={2}
+                      />
+                      <label className="vault-checkbox">
+                        <input
+                          type="checkbox"
+                          checked={mcpDraft.enabled}
+                          onChange={event => setMcpDraft(v => ({ ...v, enabled: event.target.checked }))}
+                        />{" "}
+                        Enable on save
+                      </label>
+                      <button className="toolbar-button full" type="submit" disabled={mcpAddMutation.isPending}>
+                        {mcpAddMutation.isPending ? "Saving…" : "Save MCP Connector"}
+                      </button>
+                    </form>
+                  )}
+                  {mcpError && <div className="mcp-error">{mcpError}</div>}
+                  {!user ? (
+                    <div className="mcp-empty">Sign in to connect custom MCP servers as Lexed connectors.</div>
+                  ) : mcpListQuery.isLoading ? (
+                    <div className="mcp-empty">Loading custom MCP connectors…</div>
+                  ) : (mcpListQuery.data?.servers ?? []).length === 0 ? (
+                    <div className="mcp-empty">No custom MCP servers added yet. Add an endpoint above to use it in Lexed.</div>
+                  ) : (
+                    (mcpListQuery.data?.servers ?? []).map(server => (
+                      <div key={server.id} className="mcp-vault-item">
+                        <div className="admin-row">
+                          <div className="route-icon violet"><Globe2 size={15} /></div>
+                          <div>
+                            <strong>{server.name}</strong>
+                            <small>{server.transport.toUpperCase()} · {server.toolCount} tools</small>
+                          </div>
+                          <span className={`route-status ${server.status === "connected" ? "active" : ""}`}>
+                            <i />{server.status}
+                          </span>
+                        </div>
+                        <div className="mcp-actions">
+                          <button
+                            type="button"
+                            className="tiny-action"
+                            onClick={() => {
+                              setMcpError("");
+                              mcpRefreshMutation.mutate({ id: server.id });
+                            }}
+                            disabled={mcpRefreshMutation.isPending}
+                          >
+                            {mcpRefreshMutation.isPending && mcpRefreshMutation.variables?.id === server.id
+                              ? "Testing…"
+                              : "Refresh tools"}
+                          </button>
+                          <button
+                            type="button"
+                            className="tiny-action"
+                            onClick={() => mcpToggleMutation.mutate({ id: server.id, enabled: !server.enabled })}
+                          >
+                            {server.enabled ? "Disable" : "Enable"}
+                          </button>
+                          <button
+                            type="button"
+                            className="tiny-action danger"
+                            onClick={() => mcpRemoveMutation.mutate({ id: server.id })}
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                <div className="utility-section">
+                  <div className="connection-heading">
+                    <h4>Suggested</h4>
+                    <span className="tiny-label">Terms data sync</span>
+                  </div>
+                  <div className="suggested-connections-grid">
+                    {SUGGESTED_CONNECTIONS.map(item => {
+                      const catalogMatch = connectorsSummaryQuery.data?.catalog.find(
+                        c => c.slug === item.slug
+                      );
+                      const activeAccount = (connectorsSummaryQuery.data?.accounts ?? []).find(
+                        acc => acc.toolkit.toLowerCase() === item.slug.toLowerCase() && acc.status === "ACTIVE"
+                      );
+                      return (
+                        <button
+                          key={item.slug}
+                          type="button"
+                          className={`suggested-connection-card ${activeAccount ? "connected" : ""}`}
+                          onClick={() =>
+                            startPluginConnect({
+                              slug: item.slug,
+                              name: item.name,
+                              description: item.description,
+                              toolCount: item.toolCount,
+                              suggestedHandle: catalogMatch?.suggestedHandle,
+                              dataSignalReason: catalogMatch?.dataSignalReason,
+                              source: "suggested",
+                            })
+                          }
+                        >
+                          <div className="suggested-connection-icon">
+                            <IntegrationIcon slug={item.slug} name={item.name} size={20} />
+                          </div>
+                          <div className="suggested-connection-copy">
+                            <strong>{item.name}</strong>
+                            <small>{item.description}</small>
+                          </div>
+                          <span className="suggested-connection-cta">
+                            {activeAccount ? "Connected" : "Connect"}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>}
             </motion.aside>
@@ -4483,20 +6185,29 @@ export default function Home() {
                 </div>
                 <div className="admin-key-grid">
                   {([
-                    { name: "TAVUS_API_KEY", label: "Live Video Engine Key", placeholder: "Paste live video API key…" },
+                    { name: "GOOGLE_API_KEY", label: "Lexed Core Primary Key", placeholder: "Paste primary engine key…" },
+                    { name: "GEMINI_API_KEYS", label: "Lexed Core Key Pool (comma-separated)", placeholder: "Comma-separated keys…" },
                     { name: "GROQ_API_KEY", label: "Fast Voice & Text Primary Key", placeholder: "Paste primary key…" },
                     { name: "GROQ_API_KEYS", label: "Fast Engine Key Pool (comma-separated)", placeholder: "Comma-separated keys…" },
-                    { name: "GEMINI_API_KEYS", label: "Cloud Engine Key Pool (comma-separated)", placeholder: "Comma-separated keys…" },
-                    { name: "TAVILY_API_KEY", label: "Web Search Engine Key", placeholder: "Paste web search key…" },
+                    { name: "TAVUS_API_KEY", label: "Live Video Engine Key", placeholder: "Paste live video API key…" },
+                    { name: "TAVILY_API_KEY", label: "Reference Search Primary Key", placeholder: "Paste search engine key…" },
+                    { name: "TAVILY_API_KEYS", label: "Reference Search Key Pool (comma-separated)", placeholder: "Comma-separated keys…" },
+                    { name: "STRIPE_SECRET_KEY", label: "Billing Secret Key (rk_ or sk_)", placeholder: "Paste Stripe secret or restricted key…" },
                   ] as const).map(spec => {
                     const summary = adminKeysQuery.data?.[spec.name];
                     const draft = adminKeyDrafts[spec.name] ?? "";
+                    const poolHealth =
+                      summary && typeof summary.healthyCount === "number" && summary.count > 1
+                        ? ` · ${summary.healthyCount}/${summary.count} healthy`
+                        : summary && summary.count > 1
+                          ? ` · ${summary.count} keys`
+                          : "";
                     return (
                       <div key={spec.name} className="admin-key-row">
                         <div className="admin-key-row-top">
                           <strong>{spec.label}</strong>
                           <span className="lexed-status-text">
-                            {summary?.configured ? `Active (${summary.source}${summary.count > 1 ? ` · ${summary.count} keys` : ""})` : "Not set"}
+                            {summary?.configured ? `Active (${summary.source}${poolHealth})` : "Not set"}
                           </span>
                         </div>
                         <form
@@ -4562,10 +6273,15 @@ export default function Home() {
         isBuilding={isThinking}
       />
 
-      {loginOpen && !user && (
+      {loginOpen && !signedIn && (
         <LexedLoginScreen
           onClose={() => setLoginOpen(false)}
-          onSuccess={() => setLoginOpen(false)}
+          onSuccess={() => {
+            setLocalSignedIn(true);
+            setLoginOpen(false);
+            void trpcUtils.auth.me.invalidate();
+            void trpcUtils.lexed.snapshot.invalidate();
+          }}
         />
       )}
 
@@ -4580,6 +6296,118 @@ export default function Home() {
         reason={upgradeReason}
         onOpenLogin={() => setLoginOpen(true)}
       />
+
+      <TokenUsageModal
+        open={usageOpen}
+        onClose={() => setUsageOpen(false)}
+        isSignedIn={Boolean(user)}
+        planTier={planTier}
+        usage={snapshotQuery.data?.usage ?? null}
+        stripeConfigured={Boolean(snapshotQuery.data?.stripeConfigured)}
+        onOpenUpgrade={openUpgradeModal}
+        onOpenLogin={() => setLoginOpen(true)}
+      />
+
+      {skillModalOpen && (
+        <div
+          className="lexed-pro-backdrop"
+          onClick={() => setSkillModalOpen(false)}
+        >
+          <form
+            className="skill-modal glass-panel"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="create-skill-title"
+            onClick={e => e.stopPropagation()}
+            onSubmit={e => {
+              e.preventDefault();
+              if (!skillDraft.name.trim() || !skillDraft.instruction.trim()) return;
+              createSkillMutation.mutate({
+                name: skillDraft.name.trim(),
+                slug: skillDraft.slug.trim() || undefined,
+                description: skillDraft.description.trim(),
+                instruction: skillDraft.instruction.trim(),
+              });
+            }}
+          >
+            <div className="lexed-pro-head">
+              <div className="lexed-pro-kicker">
+                <WandSparkles size={14} />
+                <span>Custom Slash Skill</span>
+              </div>
+              <button
+                type="button"
+                className="glass-icon small"
+                onClick={() => setSkillModalOpen(false)}
+                aria-label="Close skill dialog"
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <h2 id="create-skill-title" className="skill-modal-title">
+              Create your own skill
+            </h2>
+            <p className="lexed-pro-sub">
+              Type <strong>/{skillDraft.slug || skillDraft.name.toLowerCase() || "skill"}</strong> in any chat to bold it above the box and guide Lexed.
+            </p>
+            <label className="skill-field">
+              <span>Skill Name</span>
+              <input
+                required
+                maxLength={60}
+                value={skillDraft.name}
+                onChange={e => setSkillDraft(prev => ({ ...prev, name: e.target.value }))}
+                placeholder="e.g. Sales Closer"
+              />
+            </label>
+            <label className="skill-field">
+              <span>Slash Command (optional)</span>
+              <input
+                maxLength={40}
+                value={skillDraft.slug}
+                onChange={e => setSkillDraft(prev => ({ ...prev, slug: e.target.value }))}
+                placeholder="e.g. sales closer"
+              />
+            </label>
+            <label className="skill-field">
+              <span>Short Description</span>
+              <input
+                maxLength={220}
+                value={skillDraft.description}
+                onChange={e => setSkillDraft(prev => ({ ...prev, description: e.target.value }))}
+                placeholder="Helps write persuasive follow-ups with job professionalism"
+              />
+            </label>
+            <label className="skill-field">
+              <span>Skill Instructions</span>
+              <textarea
+                required
+                rows={4}
+                maxLength={2500}
+                value={skillDraft.instruction}
+                onChange={e => setSkillDraft(prev => ({ ...prev, instruction: e.target.value }))}
+                placeholder="Describe tone, formatting, and rules Lexed should apply when this skill is active…"
+              />
+            </label>
+            <div className="skill-modal-actions">
+              <button
+                type="button"
+                className="tiny-action"
+                onClick={() => setSkillModalOpen(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="action-confirm-send-btn"
+                disabled={createSkillMutation.isPending || !skillDraft.name.trim() || !skillDraft.instruction.trim()}
+              >
+                {createSkillMutation.isPending ? "Saving…" : "Save Skill"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       <AnimatePresence>
         {pendingFeatureSwitch && (
@@ -4641,6 +6469,32 @@ export default function Home() {
           </motion.div>
         )}
       </AnimatePresence>
+      <PluginConnectModal
+        target={connectModalTarget}
+        termsAccepted={Boolean(connectorsSummaryQuery.data?.termsAccepted)}
+        termsSummary={
+          connectorsSummaryQuery.data?.termsSummary ||
+          "By agreeing to Lexed Connected Services Terms of Service, you authorize Lexed to access and personalize your selected tools using the account identity, memories, and documents already provided in your workspace."
+        }
+        userIdentity={
+          connectorsSummaryQuery.data?.userIdentity || {
+            name: user?.name || "Lexed Member",
+            email: user?.email || "",
+          }
+        }
+        loading={connectLoading || connectorsConnectMutation.isPending}
+        error={connectError}
+        isConnected={Boolean(
+          connectModalTarget &&
+            (connectorsSummaryQuery.data?.accounts ?? []).some(
+              acc =>
+                acc.toolkit.toLowerCase() === connectModalTarget.slug.toLowerCase() &&
+                acc.status === "ACTIVE"
+            )
+        )}
+        onClose={closePluginConnectModal}
+        onConfirmConnect={confirmTosConnect}
+      />
     </div>
   );
 }

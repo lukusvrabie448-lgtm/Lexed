@@ -18,6 +18,7 @@ import {
   PRO_MODELS,
   PRO_PRICE_LABEL,
   ULTRA_DAILY_TOKENS,
+  ULTRA_MODELS,
   ULTRA_PRICE_LABEL,
   type PaidPlanTier,
   type PlanTier,
@@ -233,11 +234,11 @@ export function UpgradeProModal({
               </li>
               <li>
                 <Check size={13} />
-                <span>Jaer 4.5, Maer 3.6, Maer 4.3, Soka 5.5</span>
+                <span>Maer 3.6 &amp; Soka 5.5 free models</span>
               </li>
               <li className="muted">
                 <LockKeyhole size={13} />
-                <span>Pro models &amp; Lexed Code locked</span>
+                <span>Pro &amp; Ultra models, Lexed Code, and Agent Mode locked</span>
               </li>
             </ul>
           </div>
@@ -267,7 +268,7 @@ export function UpgradeProModal({
             <ul>
               <li>
                 <Sparkles size={13} />
-                <span>Unlocks {PRO_MODELS.join(", ")}</span>
+                <span>Unlocks Pro models: {PRO_MODELS.join(", ")}</span>
               </li>
               <li>
                 <Check size={13} />
@@ -297,7 +298,7 @@ export function UpgradeProModal({
                   <strong>Lexed Ultra</strong>
                   <span className="lexed-pro-tag ultra-tag">Ultra</span>
                 </div>
-                <small className="lexed-tier-audience">Maximum token throughput</small>
+                <small className="lexed-tier-audience">Maximum token throughput &amp; autonomy</small>
               </div>
               <span className="lexed-price-num">{ULTRA_PRICE_LABEL}</span>
             </div>
@@ -310,15 +311,19 @@ export function UpgradeProModal({
             <ul>
               <li>
                 <Sparkles size={13} />
-                <span>All Pro models + Lexed Code IDE &amp; MCP</span>
+                <span>Unlocks Ultra models: {ULTRA_MODELS.join(", ")}</span>
+              </li>
+              <li>
+                <Sparkles size={13} />
+                <span>Unlocks Agent Mode (autonomous web browse &amp; VM)</span>
+              </li>
+              <li>
+                <Check size={13} />
+                <span>All Pro models ({PRO_MODELS.join(", ")}) &amp; Lexed Code IDE</span>
               </li>
               <li>
                 <Check size={13} />
                 <span>{ULTRA_DAILY_TOKENS.toLocaleString()} daily token refresh (36x Free)</span>
-              </li>
-              <li>
-                <Check size={13} />
-                <span>Sustained Extreme (10x) &amp; Deep Research runs</span>
               </li>
               <li>
                 <Check size={13} />

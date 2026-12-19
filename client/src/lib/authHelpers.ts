@@ -73,3 +73,35 @@ export function parseLoginReturnQuery(search: string): {
     passwordResetCompleted,
   };
 }
+
+export function extractSignedInOpenId(mePayload: unknown): string | null {
+  if (!mePayload || typeof mePayload !== "object") return null;
+  const result = (mePayload as { result?: unknown }).result;
+  if (!result || typeof result !== "object") return null;
+  const data = (result as { data?: unknown }).data;
+  if (!data || typeof data !== "object") return null;
+  const directOpenId = (data as { openId?: unknown }).openId;
+  if (typeof directOpenId === "string" && directOpenId.trim()) {
+    return directOpenId.trim();
+  }
+  const nestedJson = (data as { json?: unknown }).json;
+  if (nestedJson && typeof nestedJson === "object") {
+    const nestedOpenId = (nestedJson as { openId?: unknown }).openId;
+    if (typeof nestedOpenId === "string" && nestedOpenId.trim()) {
+      return nestedOpenId.trim();
+    }
+  }
+  return null;
+}
+
+export function formatOAuthCallbackError(
+  error?: string | null,
+  errorDescription?: string | null
+): string {
+  const cleanError = (error ?? "").trim();
+  if (cleanError === "access_denied" || cleanError === "user_cancelled") {
+    return "Google sign-in was cancelled. No changes were made.";
+  }
+  const cleanDesc = (errorDescription ?? "").trim();
+  return cleanDesc || cleanError || "Google sign-in could not be completed.";
+}

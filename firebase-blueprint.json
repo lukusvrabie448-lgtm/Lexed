@@ -10,7 +10,7 @@
           "description": "Firebase Auth UID matching the document ID.",
           "minLength": 1,
           "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
+          "pattern": "^[a-zA-Z0-9_:\\-]+$"
         },
         "displayName": {
           "type": "string",
@@ -58,7 +58,7 @@
           "description": "Firebase Auth UID matching parent userId.",
           "minLength": 1,
           "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
+          "pattern": "^[a-zA-Z0-9_:\\-]+$"
         },
         "email": {
           "type": "string",
@@ -83,6 +83,189 @@
       },
       "required": ["uid", "email", "role", "createdAt", "updatedAt"]
     },
+    "UserPreferences": {
+      "title": "UserPreferences",
+      "description": "Durable user personalization, style, voice, and data control preferences stored per user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID matching parent userId.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_:\\-]+$"
+        },
+        "enableCustomization": {
+          "type": "boolean",
+          "description": "Whether custom personality/instructions are enabled."
+        },
+        "baseStyle": {
+          "type": "string",
+          "description": "Base personality preset.",
+          "enum": ["Default", "Listener", "Robot", "Nerd", "Cynic"]
+        },
+        "customInstructionsText": {
+          "type": "string",
+          "description": "User custom behavior and tone instructions.",
+          "maxLength": 2000
+        },
+        "nickname": {
+          "type": "string",
+          "description": "Preferred user nickname.",
+          "maxLength": 80
+        },
+        "aboutYou": {
+          "type": "string",
+          "description": "Background details shared by user.",
+          "maxLength": 1200
+        },
+        "instructionsEnabled": {
+          "type": "boolean",
+          "description": "Whether named formatting rules are active."
+        },
+        "memoryEnabled": {
+          "type": "boolean",
+          "description": "Whether automatic and saved memory is enabled."
+        },
+        "voiceProvider": {
+          "type": "string",
+          "description": "Preferred speech provider.",
+          "enum": ["auto", "groq", "tavus", "google"]
+        },
+        "voiceId": {
+          "type": "string",
+          "description": "Selected speech voice identifier.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "voiceTone": {
+          "type": "string",
+          "description": "Selected voice delivery tone.",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "voiceStyle": {
+          "type": "string",
+          "description": "Selected conversational voice style.",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "activityEnabled": {
+          "type": "boolean",
+          "description": "Whether Apps & Audio activity recording is enabled."
+        },
+        "autoDeleteMonths": {
+          "type": "number",
+          "description": "Optional auto-delete retention window in months (3, 18, 36) or null."
+        },
+        "defaultModel": {
+          "type": "string",
+          "description": "Preferred default AI model alias.",
+          "enum": ["Jaer 4.5", "Jaer 4.8", "Maer 3.6", "Maer 4.3", "Nore 5.1", "Nore 5.2", "Soka 5.5", "gemini-4-hydrogen", "gemini-3.1-flash-lite", "openai/gpt-oss-120b"]
+        },
+        "defaultThinkingTier": {
+          "type": "string",
+          "description": "Preferred default thinking tier.",
+          "enum": ["Low", "Medium", "High", "Max", "Extreme"]
+        },
+        "createdAt": {
+          "type": "object",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "object",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "uid",
+        "enableCustomization",
+        "baseStyle",
+        "customInstructionsText",
+        "nickname",
+        "aboutYou",
+        "instructionsEnabled",
+        "memoryEnabled",
+        "voiceProvider",
+        "voiceId",
+        "voiceTone",
+        "voiceStyle",
+        "activityEnabled",
+        "autoDeleteMonths",
+        "defaultModel",
+        "defaultThinkingTier",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserMemory": {
+      "title": "UserMemory",
+      "description": "User-saved persistent memory fact recalled across sessions and updates.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the memory owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_:\\-]+$"
+        },
+        "content": {
+          "type": "string",
+          "description": "Memory text content.",
+          "minLength": 2,
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "object",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "object",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["ownerId", "content", "createdAt", "updatedAt"]
+    },
+    "UserInstructionRule": {
+      "title": "UserInstructionRule",
+      "description": "Named custom formatting or behavioral instruction rule owned by a user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the rule owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_:\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Short rule title.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "rule": {
+          "type": "string",
+          "description": "Instruction rule body.",
+          "minLength": 2,
+          "maxLength": 1200
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether the instruction rule is currently active."
+        },
+        "createdAt": {
+          "type": "object",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "object",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["ownerId", "title", "rule", "enabled", "createdAt", "updatedAt"]
+    },
     "WorkspaceThread": {
       "title": "WorkspaceThread",
       "description": "A Lexed workspace conversation or agent session thread owned by a user.",
@@ -93,7 +276,7 @@
           "description": "UID of the thread owner.",
           "minLength": 1,
           "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
+          "pattern": "^[a-zA-Z0-9_:\\-]+$"
         },
         "title": {
           "type": "string",
@@ -162,14 +345,14 @@
           "description": "UID of the thread and message owner.",
           "minLength": 1,
           "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
+          "pattern": "^[a-zA-Z0-9_:\\-]+$"
         },
         "threadId": {
           "type": "string",
           "description": "Parent WorkspaceThread document ID.",
           "minLength": 1,
           "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
+          "pattern": "^[a-zA-Z0-9_:\\-]+$"
         },
         "role": {
           "type": "string",
@@ -201,7 +384,7 @@
     },
     "CreditAccount": {
       "title": "CreditAccount",
-      "description": "Daily free credits wallet (500/day) and BYOK mode flag for a Lexed user.",
+      "description": "Server-authoritative daily/weekly token allowance and non-expiring purchased token balance; client writes locked.",
       "type": "object",
       "properties": {
         "uid": {
@@ -209,15 +392,15 @@
           "description": "Firebase Auth UID.",
           "minLength": 1,
           "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
+          "pattern": "^[a-zA-Z0-9_:\\-]+$"
         },
         "balance": {
           "type": "number",
-          "description": "Remaining daily credits (0-500)."
+          "description": "Remaining daily allowance tokens."
         },
         "dailyAllowance": {
           "type": "number",
-          "description": "Daily free credit allowance (500)."
+          "description": "Daily free token allowance (500 Free, 3500 Pro, 12000 Ultra)."
         },
         "byokEnabled": {
           "type": "boolean",
@@ -225,7 +408,7 @@
         },
         "lastResetAt": {
           "type": "object",
-          "description": "Timestamp of last 24h credit refresh."
+          "description": "Timestamp of last 24h allowance refresh."
         },
         "updatedAt": {
           "type": "object",
@@ -244,7 +427,7 @@
           "description": "UID of the account owner.",
           "minLength": 1,
           "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
+          "pattern": "^[a-zA-Z0-9_:\\-]+$"
         },
         "tool": {
           "type": "string",
@@ -282,6 +465,120 @@
         }
       },
       "required": ["ownerId", "tool", "model", "delta", "balanceAfter", "status", "note", "createdAt"]
+    },
+    "SavedPaymentMethod": {
+      "title": "SavedPaymentMethod",
+      "description": "Tokenized card display metadata saved under Account Settings; strictly excludes CVC and full card numbers.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the payment method owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_:\\-]+$"
+        },
+        "brand": {
+          "type": "string",
+          "description": "Card network brand.",
+          "enum": ["visa", "mastercard", "amex", "discover", "diners", "jcb", "unionpay", "card"]
+        },
+        "last4": {
+          "type": "string",
+          "description": "Last 4 digits of the card only.",
+          "minLength": 4,
+          "maxLength": 4,
+          "pattern": "^[0-9]{4}$"
+        },
+        "expMonth": {
+          "type": "number",
+          "description": "Expiration month (1-12)."
+        },
+        "expYear": {
+          "type": "number",
+          "description": "Four-digit expiration year."
+        },
+        "holderName": {
+          "type": "string",
+          "description": "Cardholder name displayed on the billing profile.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "isDefault": {
+          "type": "boolean",
+          "description": "Whether this card is currently the main payment method."
+        },
+        "status": {
+          "type": "string",
+          "description": "Operational card status.",
+          "enum": ["active", "inactive"]
+        },
+        "source": {
+          "type": "string",
+          "description": "How the card was added.",
+          "enum": ["manual", "stripe_setup", "stripe_subscription"]
+        },
+        "stripePaymentMethodId": {
+          "type": "string",
+          "description": "Optional Stripe PaymentMethod token ID (pm_...).",
+          "maxLength": 128,
+          "pattern": "^(|pm_[a-zA-Z0-9_]+)$"
+        },
+        "createdAt": {
+          "type": "object",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "object",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "brand",
+        "last4",
+        "expMonth",
+        "expYear",
+        "holderName",
+        "isDefault",
+        "status",
+        "source",
+        "stripePaymentMethodId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SealedVault": {
+      "title": "SealedVault",
+      "description": "AES-256-GCM encrypted user workspace vault backup (/users/{userId}/private/vault) surviving app updates.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID matching parent userId.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_:\\-]+$"
+        },
+        "ciphertext": {
+          "type": "string",
+          "description": "Server-sealed AES-256-GCM vault payload prefixed with v1.",
+          "minLength": 16,
+          "maxLength": 500000,
+          "pattern": "^v1\\..+$"
+        },
+        "updatedAtIso": {
+          "type": "string",
+          "description": "ISO-8601 timestamp when the vault snapshot was sealed.",
+          "minLength": 10,
+          "maxLength": 64
+        },
+        "updatedAt": {
+          "type": "object",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["uid", "ciphertext", "updatedAtIso", "updatedAt"]
     }
   },
   "firestore": {
@@ -295,7 +592,25 @@
       "schema": {
         "$ref": "#/entities/UserPrivateInfo"
       },
-      "description": "Isolated PII document (/users/{userId}/private/info) holding verified email and immutable member role."
+      "description": "Isolated PII document (/users/{userId}/private/info) and AES-256-GCM SealedVault snapshot (/users/{userId}/private/vault)."
+    },
+    "/users/{userId}/preferences/{docId}": {
+      "schema": {
+        "$ref": "#/entities/UserPreferences"
+      },
+      "description": "Durable user personalization, voice, and privacy preferences (/users/{userId}/preferences/settings)."
+    },
+    "/users/{userId}/memories/{memoryId}": {
+      "schema": {
+        "$ref": "#/entities/UserMemory"
+      },
+      "description": "User-saved persistent memory entries synced across sessions and deployments."
+    },
+    "/users/{userId}/instructions/{ruleId}": {
+      "schema": {
+        "$ref": "#/entities/UserInstructionRule"
+      },
+      "description": "Named custom formatting and behavioral instruction rules owned by the user."
     },
     "/users/{userId}/threads/{threadId}": {
       "schema": {
@@ -320,6 +635,12 @@
         "$ref": "#/entities/CreditLedgerEntry"
       },
       "description": "Immutable credit deduction and auto-refund audit history."
+    },
+    "/users/{userId}/paymentMethods/{methodId}": {
+      "schema": {
+        "$ref": "#/entities/SavedPaymentMethod"
+      },
+      "description": "Saved payment card metadata (strictly excluding CVC and full card numbers) synced across sessions and deployments."
     }
   }
 }

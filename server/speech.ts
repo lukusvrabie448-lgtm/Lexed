@@ -1,8 +1,10 @@
 import type { Request, Response } from "express";
 import { sdk } from "./_core/sdk";
-import { createLiveAiClient, createTtsAiClient, getGeminiApiKey } from "./google-clients";
-import { getGroqApiKey, getGroqKeyPool, getTavusApiKey } from "./runtime-keys";
+import { createLiveAiClient, createTtsAiClient } from "./google-clients";
+import { getGeminiKeyPool, getGroqApiKey, getGroqKeyPool, getTavusApiKey, markGeminiApiKeyInvalid } from "./runtime-keys";
 import { getUserSettings, listUserMemories, saveAudioRecording } from "./db";
+import { LEXED_CORE_VOICES, resolveVoiceProfile } from "../shared/voices";
+import { LEXED_CREATOR_IDENTITY_PROMPT } from "../shared/creatorIdentity";
 
 export type VoiceProviderId = "groq" | "tavus" | "google";
 
@@ -32,12 +34,15 @@ export const VOICE_TONE_PRESETS: VoiceTonePreset[] = [
   { id: "Executive", label: "Executive", promptHint: "confident, concise, executive briefing", orpheusTag: "" },
 ];
 
-export const GROQ_ORPHEUS_VOICES: GoogleVoiceItem[] = [
-  { id: "troy", name: "Atlas", group: "Male", tone: "Warm · Studio", description: "Custom Lexed resonant baritone", languageCode: "en-US", provider: "groq" },
-  { id: "diana", name: "Nova", group: "Female", tone: "Clear · Conversational", description: "Custom Lexed poised vocal clarity", languageCode: "en-US", provider: "groq" },
-  { id: "autumn", name: "Lyra", group: "Female", tone: "Expressive · Soft", description: "Custom Lexed warm natural voice", languageCode: "en-US", provider: "groq" },
-  { id: "daniel", name: "Orion", group: "Male", tone: "Calm · Executive", description: "Custom Lexed composed briefing voice", languageCode: "en-US", provider: "groq" },
-];
+export const GROQ_ORPHEUS_VOICES: GoogleVoiceItem[] = LEXED_CORE_VOICES.map(voice => ({
+  id: voice.id,
+  name: voice.name,
+  group: voice.group,
+  tone: voice.tone,
+  description: voice.description,
+  languageCode: voice.languageCode,
+  provider: "groq" as const,
+}));
 
 const GROQ_VOICE_IDS = new Set(["troy", "diana", "autumn", "hannah", "austin", "daniel"]);
 const TAVUS_LIVE_ALIASES = ["Vesper", "Solace"];
@@ -195,12 +200,12 @@ const CURATED_GEMINI_VOICES: GoogleVoiceItem[] = [
 export async function listVoices(req: Request, res: Response) {
   await sdk.resolveActor(req);
 
-  const geminiKey = getGeminiApiKey();
+  const geminiPool = getGeminiKeyPool();
   const groqKey = getGroqApiKey();
   const tavusKey = getTavusApiKey();
 
   let googleVoices: GoogleVoiceItem[] = [];
-  if (geminiKey) {
+  for (const geminiKey of geminiPool) {
     try {
       const response = await createLiveAiClient(geminiKey).voices.list({
         type: ["prebuilt"],
@@ -222,13 +227,20 @@ export async function listVoices(req: Request, res: Response) {
           name: idx === 0 ? "Aria" : "Kairo",
         }));
       }
+      if (googleVoices.length > 0) break;
     } catch (error) {
       const detail = error instanceof Error ? error.message : "Could not load voices from Google.";
-      if (process.env.NODE_ENV !== "test" && !detail.includes("API key not valid")) {
+      if (/api[_ ]?key[_ ]?not[_ ]?valid|api_key_invalid/i.test(detail)) {
+        markGeminiApiKeyInvalid(geminiKey);
+        continue;
+      }
+      if (process.env.NODE_ENV !== "test") {
         console.warn("[Google Voices] Request failed:", detail);
       }
-      googleVoices = CURATED_GEMINI_VOICES;
     }
+  }
+  if (googleVoices.length === 0 && geminiPool.length > 0) {
+    googleVoices = CURATED_GEMINI_VOICES;
   }
 
   const tavusCatalog = tavusKey ? await fetchTavusCatalog(tavusKey) : { voices: [], replicas: [] };
@@ -247,9 +259,10 @@ export async function listVoices(req: Request, res: Response) {
         },
       ];
 
+  const coreIds = new Set(GROQ_ORPHEUS_VOICES.map(v => v.id));
   const voices: GoogleVoiceItem[] = [
     ...GROQ_ORPHEUS_VOICES,
-    ...curatedTavus.slice(0, 1),
+    ...curatedTavus.filter(v => !coreIds.has(v.id)).slice(0, 1),
     ...(googleVoices.length ? googleVoices.slice(0, 1) : CURATED_GEMINI_VOICES.slice(0, 1)),
   ];
 
@@ -260,50 +273,81 @@ export async function listVoices(req: Request, res: Response) {
     providers: {
       groq: Boolean(groqKey),
       tavus: Boolean(tavusKey),
-      google: Boolean(geminiKey),
+      google: geminiPool.length > 0,
     },
     tavusReplicas: tavusCatalog.replicas,
     source: groqKey ? "groq+google" : "google",
   });
 }
 
-async function synthesizeWithGroqOrpheus(text: string, voice: string, tone: string): Promise<Buffer | null> {
+async function synthesizeWithGroqOrpheus(
+  text: string,
+  voice: string,
+  tone: string
+): Promise<{ audio: Buffer | null; error?: string }> {
   const groqPool = getGroqKeyPool();
-  if (!groqPool.length) return null;
-  const orpheusVoice = GROQ_VOICE_IDS.has(voice.toLowerCase()) ? voice.toLowerCase() : "troy";
-  const input = formatOrpheusTextWithTone(text, tone);
+  if (!groqPool.length) return { audio: null, error: "GROQ_API_KEY is not configured." };
+  const profile = resolveVoiceProfile(voice);
+  const lower = (profile?.id || voice).toLowerCase();
+  const orpheusVoice = GROQ_VOICE_IDS.has(lower)
+    ? lower
+    : lower === "kore" || lower.startsWith("tavus-")
+      ? "diana"
+      : "troy";
+  const taggedInput = formatOrpheusTextWithTone(text, tone || profile?.toneStyle);
+  const plainInput = text.trim().slice(0, 3900);
+  const inputVariants = taggedInput !== plainInput ? [taggedInput, plainInput] : [plainInput];
+  let lastError = "";
 
   for (const apiKey of groqPool) {
-    try {
-      const response = await fetch("https://api.groq.com/openai/v1/audio/speech", {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${apiKey}`,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({
-          model: "canopylabs/orpheus-v1-english",
-          input,
-          voice: orpheusVoice,
-          response_format: "wav",
-        }),
-        signal: AbortSignal.timeout(25000),
-      });
-      if (!response.ok) continue;
-      const arr = await response.arrayBuffer();
-      const buf = Buffer.from(arr);
-      if (buf.length >= 44 && buf.length <= 20_000_000) {
-        return buf;
+    for (const input of inputVariants) {
+      try {
+        const response = await fetch("https://api.groq.com/openai/v1/audio/speech", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${apiKey}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            model: "canopylabs/orpheus-v1-english",
+            input,
+            voice: orpheusVoice,
+            response_format: "wav",
+          }),
+          signal: AbortSignal.timeout(25000),
+        });
+        if (!response.ok) {
+          const errPayload = (await response.json().catch(() => ({}))) as { error?: { message?: string; code?: string } };
+          lastError = errPayload?.error?.message || `Groq Orpheus failed (${response.status})`;
+          if (response.status === 400 && input !== plainInput) {
+            continue;
+          }
+          break;
+        }
+        const arr = await response.arrayBuffer();
+        const buf = Buffer.from(arr);
+        if (buf.length >= 44 && buf.length <= 20_000_000) {
+          return { audio: buf };
+        }
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : "Groq Orpheus network error";
       }
-    } catch {
-      // try next key or fallback to Google
     }
   }
-  return null;
+  if (lastError && process.env.NODE_ENV !== "test") {
+    console.warn("[Groq Orpheus TTS] Failed:", lastError);
+  }
+  return { audio: null, error: lastError };
 }
 
 export async function synthesizeSpeech(req: Request, res: Response) {
-  const actor = await sdk.resolveActor(req);
+  const actor = await sdk.authenticateRequest(req).catch(() => null);
+  if (!actor) {
+    return res.status(401).json({
+      code: "SIGN_IN_REQUIRED",
+      message: "Sign in to use Lexed Voiceover.",
+    });
+  }
 
   const body = req.body as {
     text?: unknown;
@@ -314,7 +358,11 @@ export async function synthesizeSpeech(req: Request, res: Response) {
   };
   const text = typeof body.text === "string" ? body.text.trim() : "";
   const voice = typeof body.voice === "string" && body.voice.trim() ? body.voice.trim() : "troy";
-  const tone = typeof body.tone === "string" && body.tone.trim() ? body.tone.trim() : "Warm";
+  const profile = resolveVoiceProfile(voice);
+  const tone =
+    typeof body.tone === "string" && body.tone.trim()
+      ? body.tone.trim()
+      : profile?.toneStyle || "Warm";
   const requestedProvider = typeof body.provider === "string" ? body.provider.trim().toLowerCase() : "auto";
 
   if (!text) return res.status(400).json({ message: "Speech text is required." });
@@ -326,13 +374,10 @@ export async function synthesizeSpeech(req: Request, res: Response) {
   }
 
   const preset = resolveVoiceTonePreset(tone);
-  const preferGroq =
-    requestedProvider === "groq" ||
-    (requestedProvider !== "google" && GROQ_VOICE_IDS.has(voice.toLowerCase()));
-
-  if (preferGroq && getGroqKeyPool().length > 0) {
-    const groqAudio = await synthesizeWithGroqOrpheus(text, voice, preset.id);
-    if (groqAudio) {
+  let groqError = "";
+  if (requestedProvider !== "google") {
+    const groqAttempt = await synthesizeWithGroqOrpheus(text, voice, preset.id);
+    if (groqAttempt.audio) {
       await saveAudioRecording({
         userId: actor.id,
         title: typeof body.title === "string" && body.title.trim() ? body.title : `Live speech (${preset.id})`,
@@ -348,100 +393,128 @@ export async function synthesizeSpeech(req: Request, res: Response) {
           "content-type": "audio/wav",
           "cache-control": "no-store",
           "x-tts-provider": "groq",
-          "content-length": String(groqAudio.length),
+          "content-length": String(groqAttempt.audio.length),
         })
-        .send(groqAudio);
+        .send(groqAttempt.audio);
     }
+    groqError = groqAttempt.error ?? "";
   }
 
-  const apiKey = getGeminiApiKey();
-  if (!apiKey) {
-    if (getGroqKeyPool().length > 0) {
-      const groqRetry = await synthesizeWithGroqOrpheus(text, "troy", preset.id);
-      if (groqRetry) {
+  const geminiPool = getGeminiKeyPool();
+  const googleVoice =
+    profile?.geminiPrebuiltName ||
+    (GROQ_VOICE_IDS.has(voice.toLowerCase()) || voice.startsWith("tavus-") ? "Orus" : voice);
+  const speechStyleHint = profile
+    ? `${preset.promptHint}, ${profile.promptHint}`
+    : preset.promptHint;
+  const ttsModels = [
+    ...new Set([
+      process.env.GEMINI_TTS_MODEL?.trim() || "gemini-2.5-flash-preview-tts",
+      "gemini-3.8-flash-lite-tts",
+    ]),
+  ];
+  let lastGoogleError = "";
+
+  for (const apiKey of geminiPool) {
+    for (const ttsModel of ttsModels) {
+      try {
+        const response = await createTtsAiClient(apiKey).models.generateContent({
+          model: ttsModel,
+          contents: [
+            {
+              role: "user",
+              parts: [
+                {
+                  text,
+                  speechMetadata: {
+                    style: speechStyleHint,
+                  },
+                },
+              ],
+            },
+          ],
+          config: {
+            responseModalities: ["AUDIO"],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: {
+                  voiceName: googleVoice,
+                },
+              },
+            },
+          },
+        });
+
+        const parts = response.candidates?.[0]?.content?.parts ?? [];
+        const audioData = parts.find(part => typeof part.inlineData?.data === "string" && part.inlineData.data.length > 0)?.inlineData?.data;
+        if (!audioData) {
+          lastGoogleError = "Voice synthesis returned no audio.";
+          continue;
+        }
+
+        const audio = Buffer.from(audioData, "base64");
+        if (audio.length < 44 || audio.length > 20_000_000) {
+          lastGoogleError = "Voice synthesis returned invalid audio.";
+          continue;
+        }
+
+        await saveAudioRecording({
+          userId: actor.id,
+          title: typeof body.title === "string" && body.title.trim() ? body.title : `Live speech (${preset.id})`,
+          voiceId: googleVoice,
+          provider: "Lexed Studio Voice",
+          tone: preset.id,
+          transcriptPreview: text,
+        }).catch(() => undefined);
+
         return res
           .status(200)
           .set({
             "content-type": "audio/wav",
             "cache-control": "no-store",
-            "x-tts-provider": "groq",
-            "content-length": String(groqRetry.length),
+            "x-tts-provider": "google",
+            "content-length": String(audio.length),
           })
-          .send(groqRetry);
+          .send(audio);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : "unknown error";
+        lastGoogleError = detail;
+        if (/api[_ ]?key[_ ]?not[_ ]?valid|api_key_invalid/i.test(detail)) {
+          markGeminiApiKeyInvalid(apiKey);
+          break;
+        }
       }
     }
-    return res.status(503).json({ message: "Voice playback requires a voice engine key configured on the server." });
   }
 
-  try {
-    const googleVoice = GROQ_VOICE_IDS.has(voice.toLowerCase()) || voice.startsWith("tavus-") ? "Kore" : voice;
-    const response = await createTtsAiClient(apiKey).models.generateContent({
-      model: process.env.GEMINI_TTS_MODEL?.trim() || "gemini-3.8-flash-lite-tts",
-      contents: [
-        {
-          role: "user",
-          parts: [
-            {
-              text,
-              speechMetadata: {
-                style: preset.promptHint,
-              },
-            },
-          ],
-        },
-      ],
-      config: {
-        responseModalities: ["AUDIO"],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: {
-              voiceName: googleVoice,
-            },
-          },
-        },
-      },
-    });
-
-    const parts = response.candidates?.[0]?.content?.parts ?? [];
-    const audioData = parts.find(part => typeof part.inlineData?.data === "string" && part.inlineData.data.length > 0)?.inlineData?.data;
-    if (!audioData) {
-      return res.status(502).json({ message: "Voice synthesis returned no audio." });
+  if (requestedProvider === "google" && getGroqKeyPool().length > 0) {
+    const groqRetry = await synthesizeWithGroqOrpheus(text, voice, preset.id);
+    if (groqRetry.audio) {
+      return res
+        .status(200)
+        .set({
+          "content-type": "audio/wav",
+          "cache-control": "no-store",
+          "x-tts-provider": "groq",
+          "content-length": String(groqRetry.audio.length),
+        })
+        .send(groqRetry.audio);
     }
-
-    const audio = Buffer.from(audioData, "base64");
-    if (audio.length < 44 || audio.length > 20_000_000) {
-      return res.status(502).json({ message: "Voice synthesis returned invalid audio." });
-    }
-
-    await saveAudioRecording({
-      userId: actor.id,
-      title: typeof body.title === "string" && body.title.trim() ? body.title : `Live speech (${preset.id})`,
-      voiceId: googleVoice,
-      provider: "Lexed Studio Voice",
-      tone: preset.id,
-      transcriptPreview: text,
-    }).catch(() => undefined);
-
-    return res
-      .status(200)
-      .set({
-        "content-type": "audio/wav",
-        "cache-control": "no-store",
-        "x-tts-provider": "google",
-        "content-length": String(audio.length),
-      })
-      .send(audio);
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : "unknown error";
-    console.warn("[Google TTS] Request failed:", detail);
-    return res.status(502).json({
-      message: `Voice synthesis is unavailable: ${detail}`,
-    });
   }
+
+  return res.status(502).json({
+    message: [groqError, lastGoogleError].filter(Boolean).join(" · ") || "Voice playback requires an active voice engine key.",
+  });
 }
 
 export async function transcribeSpeech(req: Request, res: Response) {
-  await sdk.resolveActor(req);
+  const actor = await sdk.authenticateRequest(req).catch(() => null);
+  if (!actor) {
+    return res.status(401).json({
+      code: "SIGN_IN_REQUIRED",
+      message: "Sign in to use Lexed Voice input.",
+    });
+  }
   const groqKey = getGroqApiKey();
   if (!groqKey) {
     return res.status(503).json({ message: "Live voice transcription requires speech engine configuration on the server." });
@@ -484,7 +557,13 @@ export async function transcribeSpeech(req: Request, res: Response) {
 }
 
 export async function createTavusLiveSession(req: Request, res: Response) {
-  const actor = await sdk.resolveActor(req);
+  const actor = await sdk.authenticateRequest(req).catch(() => null);
+  if (!actor) {
+    return res.status(401).json({
+      code: "SIGN_IN_REQUIRED",
+      message: "Sign in to use Lexed Live voice and video.",
+    });
+  }
   const tavusKey = getTavusApiKey();
   if (!tavusKey) {
     return res.status(503).json({ message: "Lexed Live Avatar requires a live video key configured on the server." });
@@ -518,6 +597,7 @@ export async function createTavusLiveSession(req: Request, res: Response) {
 
   const systemPrompt = [
     "You are Lexed Live, an intelligent, natural conversational voice and video companion.",
+    LEXED_CREATOR_IDENTITY_PROMPT,
     `Voice & delivery tone: ${preset.id} (${preset.promptHint}).`,
     settings.enableCustomization ? `Base personality style: ${settings.baseStyle}.` : "",
     settings.enableCustomization && settings.nickname.trim() ? `User nickname: ${settings.nickname.trim()}` : "",

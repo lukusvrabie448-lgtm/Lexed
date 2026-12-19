@@ -1,18 +1,51 @@
 import {
+  CheckCircle2,
   ChevronDown,
+  ExternalLink,
   Eye,
+  FileText,
   Gamepad2,
   Globe2,
+  Hand,
+  Keyboard,
   LayoutTemplate,
   Monitor,
+  MousePointer2,
   RefreshCw,
   Search,
   Terminal,
+  UserCheck,
 } from "lucide-react";
 import { useEffect, useMemo, useState, type RefObject } from "react";
 
+export type AgentVmCursorState = {
+  x: number; // normalized 0..1
+  y: number; // normalized 0..1
+  action?: string;
+  label?: string;
+};
+
+export type AgentTakeoverPrompt = {
+  requestId: string;
+  sessionId: string;
+  service: string;
+  title: string;
+  reason: string;
+  targetUrl?: string;
+  suggestedSteps?: string[];
+};
+
 export type AgentVmObservation = {
-  kind: "search" | "page" | "map" | "crawl" | "canvas" | "playtest";
+  kind:
+    | "search"
+    | "page"
+    | "map"
+    | "crawl"
+    | "canvas"
+    | "playtest"
+    | "doc"
+    | "social"
+    | "takeover";
   title: string;
   url?: string;
   query?: string;
@@ -24,6 +57,22 @@ export type AgentVmObservation = {
   snapshot?: Record<string, unknown>;
   screenshotDataUrl?: string;
   keys?: string[];
+  cursor?: AgentVmCursorState;
+  typedText?: string;
+  doc?: { id: string; title: string; content: string; service: string };
+  social?: {
+    service: string;
+    accountLabel: string;
+    section: string;
+    items: Array<{ id: string; title: string; subtitle: string; detail: string }>;
+  };
+  takeover?: {
+    service: string;
+    title: string;
+    reason: string;
+    status: "waiting" | "completed" | "cancelled";
+    userNote?: string;
+  };
 };
 
 export type AgentVmStep = {
@@ -81,6 +130,10 @@ export function AgentVmPanel({
   isActiveHost,
   isThinking,
   activeKeys,
+  vmCursor,
+  pendingTakeover,
+  takeoverSubmitting,
+  onSubmitTakeover,
   buildSrcDoc,
   frameRef,
   onFrameLoad,
@@ -91,6 +144,14 @@ export function AgentVmPanel({
   isActiveHost: boolean;
   isThinking: boolean;
   activeKeys: string[];
+  vmCursor?: AgentVmCursorState | null;
+  pendingTakeover?: AgentTakeoverPrompt | null;
+  takeoverSubmitting?: boolean;
+  onSubmitTakeover?: (payload: {
+    requestId: string;
+    completed: boolean;
+    note: string;
+  }) => Promise<void> | void;
   buildSrcDoc: (html: string) => string;
   frameRef?: RefObject<HTMLIFrameElement | null>;
   onFrameLoad?: () => void;
@@ -101,6 +162,8 @@ export function AgentVmPanel({
   const [traceOpen, setTraceOpen] = useState(true);
   const [selectedObsIndex, setSelectedObsIndex] = useState<number | null>(null);
   const [selectedPageIdx, setSelectedPageIdx] = useState(0);
+  const [takeoverNote, setTakeoverNote] = useState("");
+  const [userInteractiveMode, setUserInteractiveMode] = useState(false);
 
   useEffect(() => {
     if (vmHtml) {
@@ -108,10 +171,20 @@ export function AgentVmPanel({
     }
   }, [vmHtml]);
 
+  useEffect(() => {
+    if (pendingTakeover) {
+      setTakeoverNote("");
+      setUserInteractiveMode(true);
+    } else {
+      setUserInteractiveMode(false);
+    }
+  }, [pendingTakeover?.requestId]);
+
   const observationSteps = useMemo(
     () =>
-      steps
-        .filter((s): s is AgentVmStep & { observation: AgentVmObservation } => Boolean(s.observation)),
+      steps.filter(
+        (s): s is AgentVmStep & { observation: AgentVmObservation } => Boolean(s.observation)
+      ),
     [steps]
   );
 
@@ -168,11 +241,22 @@ export function AgentVmPanel({
     [steps]
   );
 
+  const effectiveCursor = vmCursor ?? latestObservation?.cursor ?? null;
+
   const vmStateLabel = useMemo(() => {
-    if (activeKeys.length > 0 || runningStep?.tool === "canvas_playtest") {
-      return "Playtesting";
+    if (pendingTakeover) return "Your takeover";
+    if (userInteractiveMode) return "Manual control";
+    if (
+      activeKeys.length > 0 ||
+      vmCursor ||
+      runningStep?.tool === "canvas_playtest" ||
+      runningStep?.tool === "vm_mouse_keyboard"
+    ) {
+      return "Controlling VM";
     }
     if (runningStep?.tool === "canvas_update") return "Booting VM";
+    if (runningStep?.tool === "workspace_write_doc") return "Writing doc";
+    if (runningStep?.tool === "social_browse_account") return "Social sync";
     if (runningStep?.tool === "tavily_search") return "Searching web";
     if (runningStep?.tool === "tavily_extract" || runningStep?.tool === "tavily_crawl") {
       return "Browsing pages";
@@ -185,7 +269,10 @@ export function AgentVmPanel({
     if (latestObservation) return "Observed";
     return isActiveHost && isThinking ? "Connecting web" : "Standby";
   }, [
+    pendingTakeover,
+    userInteractiveMode,
     activeKeys.length,
+    vmCursor,
     runningStep,
     vmHtml,
     webTrailSteps.length,
@@ -236,12 +323,23 @@ export function AgentVmPanel({
     };
   }, [latestObservation, selectedPageIdx]);
 
+  const handleTakeoverAction = (completed: boolean) => {
+    if (!pendingTakeover || !onSubmitTakeover || takeoverSubmitting) return;
+    void onSubmitTakeover({
+      requestId: pendingTakeover.requestId,
+      completed,
+      note: takeoverNote.trim(),
+    });
+  };
+
   return (
     <section className="agent-vm-shell" aria-label="Lexed Agent VM">
       <header className="agent-vm-topbar">
         <div className="agent-vm-title">
           <span
-            className={`agent-vm-led ${isActiveHost && isThinking ? "live" : ""}`}
+            className={`agent-vm-led ${
+              pendingTakeover ? "takeover" : isActiveHost && isThinking ? "live" : ""
+            }`}
             aria-hidden="true"
           />
           <Monitor size={13} />
@@ -271,6 +369,19 @@ export function AgentVmPanel({
                 <Eye size={11} /> AI View
               </button>
             </div>
+          )}
+
+          {vmHtml && (
+            <button
+              type="button"
+              className={`agent-vm-btn ${userInteractiveMode ? "active" : ""}`}
+              onClick={() => setUserInteractiveMode(v => !v)}
+              aria-pressed={userInteractiveMode}
+              title="Toggle manual keyboard & mouse control inside the VM"
+            >
+              <Hand size={11} />
+              <span>{userInteractiveMode ? "Controlling" : "Take over"}</span>
+            </button>
           )}
 
           {vmHtml && (
@@ -313,9 +424,28 @@ export function AgentVmPanel({
           />
         )}
 
+        {/* Live Virtual Mouse Cursor Overlay */}
+        {effectiveCursor && !pendingTakeover && (
+          <div
+            className={`agent-vm-cursor ${effectiveCursor.action ? `is-${effectiveCursor.action}` : ""}`}
+            style={{
+              left: `${Math.max(4, Math.min(94, effectiveCursor.x * 100))}%`,
+              top: `${Math.max(4, Math.min(94, effectiveCursor.y * 100))}%`,
+            }}
+            aria-hidden="true"
+          >
+            <MousePointer2 size={16} />
+            {effectiveCursor.label && (
+              <span className="agent-vm-cursor-tag">{effectiveCursor.label}</span>
+            )}
+          </div>
+        )}
+
         {vmHtml &&
           tab === "screen" &&
-          (activeKeys.length > 0 || runningStep?.tool === "canvas_playtest") && (
+          (activeKeys.length > 0 ||
+            runningStep?.tool === "canvas_playtest" ||
+            runningStep?.tool === "vm_mouse_keyboard") && (
             <div className="agent-vm-keys-hud" aria-label="Agent VM Keyboard Input">
               <div className="vm-wasd-grid">
                 <span />
@@ -345,12 +475,18 @@ export function AgentVmPanel({
           )}
 
         {(!vmHtml || tab === "vision") && (
-          <div className={`agent-vm-vision ${runningStep && isActiveHost && isThinking ? "is-traversing" : ""}`}>
+          <div
+            className={`agent-vm-vision ${
+              runningStep && isActiveHost && isThinking ? "is-traversing" : ""
+            }`}
+          >
             {latestObservation ? (
               <>
                 <div className={`agent-vm-address ${runningStep ? "is-browsing" : ""}`}>
                   {latestObservation.kind === "search" ? (
                     <Search size={12} className={runningStep ? "agent-vm-icon-pulse" : ""} />
+                  ) : latestObservation.kind === "doc" ? (
+                    <FileText size={12} />
                   ) : (
                     <Globe2 size={12} className={runningStep ? "agent-vm-icon-spin" : ""} />
                   )}
@@ -375,7 +511,8 @@ export function AgentVmPanel({
                       const obsIdx = observationSteps.findIndex(
                         s => s.step === step.step && s.tool === step.tool
                       );
-                      const isCurrent = activeObservationStep?.step === step.step &&
+                      const isCurrent =
+                        activeObservationStep?.step === step.step &&
                         activeObservationStep?.tool === step.tool;
                       const label =
                         step.observation.kind === "search"
@@ -406,6 +543,60 @@ export function AgentVmPanel({
                         </button>
                       );
                     })}
+                  </div>
+                )}
+
+                {latestObservation.kind === "doc" && latestObservation.doc && (
+                  <div className="agent-vm-doc-card">
+                    <div className="agent-vm-doc-head">
+                      <FileText size={13} />
+                      <strong>{latestObservation.doc.title}</strong>
+                      <span>{latestObservation.doc.service}</span>
+                    </div>
+                    <pre className="agent-vm-doc-body">{latestObservation.doc.content}</pre>
+                  </div>
+                )}
+
+                {latestObservation.kind === "social" && latestObservation.social && (
+                  <div className="agent-vm-social-card">
+                    <div className="agent-vm-social-head">
+                      <strong>
+                        {latestObservation.social.service} ·{" "}
+                        {latestObservation.social.accountLabel}
+                      </strong>
+                      <span>{latestObservation.social.section}</span>
+                    </div>
+                    {latestObservation.summary && (
+                      <p className="agent-vm-social-summary">{latestObservation.summary}</p>
+                    )}
+                    <div className="agent-vm-feed">
+                      {latestObservation.social.items.map(item => (
+                        <div key={item.id} className="agent-vm-result">
+                          <strong>{item.title}</strong>
+                          <small>{item.subtitle}</small>
+                          {item.detail && <p>{item.detail}</p>}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {latestObservation.kind === "takeover" && latestObservation.takeover && (
+                  <div className="agent-vm-doc-card">
+                    <div className="agent-vm-doc-head">
+                      <UserCheck size={13} />
+                      <strong>{latestObservation.takeover.title}</strong>
+                      <span>{latestObservation.takeover.status}</span>
+                    </div>
+                    <p className="agent-vm-social-summary">
+                      {latestObservation.takeover.reason}
+                    </p>
+                    {latestObservation.takeover.userNote && (
+                      <div className="agent-vm-takeover-saved-note">
+                        <CheckCircle2 size={12} />
+                        <span>User note: {latestObservation.takeover.userNote}</span>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -457,11 +648,19 @@ export function AgentVmPanel({
                     )}
                     <div
                       key={`page-${activeObservationStep?.step ?? 0}-${selectedPageIdx}`}
-                      className={`agent-vm-reader agent-vm-reader-enter ${runningStep && (runningStep.tool === "tavily_extract" || runningStep.tool === "tavily_crawl") ? "is-reading" : ""}`}
+                      className={`agent-vm-reader agent-vm-reader-enter ${
+                        runningStep &&
+                        (runningStep.tool === "tavily_extract" ||
+                          runningStep.tool === "tavily_crawl")
+                          ? "is-reading"
+                          : ""
+                      }`}
                     >
-                      {runningStep && (runningStep.tool === "tavily_extract" || runningStep.tool === "tavily_crawl") && (
-                        <div className="agent-vm-scanline" aria-hidden="true" />
-                      )}
+                      {runningStep &&
+                        (runningStep.tool === "tavily_extract" ||
+                          runningStep.tool === "tavily_crawl") && (
+                          <div className="agent-vm-scanline" aria-hidden="true" />
+                        )}
                       <strong>{activePageEntry?.title || latestObservation.title}</strong>
                       <pre>
                         {activePageEntry?.content ||
@@ -499,6 +698,12 @@ export function AgentVmPanel({
                       <span>Goal</span>
                       <strong>{latestObservation.title}</strong>
                     </div>
+                    {latestObservation.typedText && (
+                      <div className="agent-vm-dom-row">
+                        <span>Typed</span>
+                        <strong>{latestObservation.typedText}</strong>
+                      </div>
+                    )}
                     {snapshotView?.viewport && (
                       <div className="agent-vm-dom-row">
                         <span>Viewport</span>
@@ -542,18 +747,91 @@ export function AgentVmPanel({
               </>
             ) : (
               <div className="agent-vm-standby">
-                <Globe2 size={20} />
+                <Keyboard size={20} />
                 <strong>Agent VM ready</strong>
                 <p>
                   {isActiveHost && isThinking
-                    ? "Searching the live web and capturing observations…"
-                    : "Lexed’s live web browser, page reads, and VM observations appear here."}
+                    ? "Using mouse, keyboard, web search, and workspace tools…"
+                    : "Lexed’s keyboard/mouse controls, docs, social accounts, and web observations appear here."}
                 </p>
               </div>
             )}
           </div>
         )}
       </div>
+
+      {/* Interactive Human Takeover Console */}
+      {isActiveHost && pendingTakeover && (
+        <div
+          className="agent-vm-takeover-panel"
+          role="region"
+          aria-label="User Takeover Required"
+          data-testid="agent-vm-takeover-panel"
+        >
+          <div className="agent-vm-takeover-head">
+            <UserCheck size={14} />
+            <div>
+              <strong>{pendingTakeover.title}</strong>
+              <span>
+                {pendingTakeover.service} · Lexed paused for your takeover
+              </span>
+            </div>
+          </div>
+
+          <p className="agent-vm-takeover-reason">{pendingTakeover.reason}</p>
+
+          {pendingTakeover.suggestedSteps && pendingTakeover.suggestedSteps.length > 0 && (
+            <ul className="agent-vm-takeover-steps">
+              {pendingTakeover.suggestedSteps.map((stepText, idx) => (
+                <li key={idx}>{stepText}</li>
+              ))}
+            </ul>
+          )}
+
+          {pendingTakeover.targetUrl && (
+            <a
+              href={pendingTakeover.targetUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="agent-vm-takeover-link"
+            >
+              <span>Open {pendingTakeover.service} login page</span>
+              <ExternalLink size={12} />
+            </a>
+          )}
+
+          <label className="agent-vm-takeover-note-label">
+            <span>Note for Lexed when you finish</span>
+            <textarea
+              rows={2}
+              value={takeoverNote}
+              onChange={e => setTakeoverNote(e.target.value)}
+              placeholder="Tell Lexed what you signed into or completed…"
+              aria-label="Note telling Lexed what you have done"
+            />
+          </label>
+
+          <div className="agent-vm-takeover-actions">
+            <button
+              type="button"
+              className="lexed-white-cta"
+              disabled={takeoverSubmitting}
+              onClick={() => handleTakeoverAction(true)}
+              data-testid="takeover-handback-btn"
+            >
+              {takeoverSubmitting ? "Resuming…" : "Hand back to Lexed"}
+            </button>
+            <button
+              type="button"
+              className="tiny-action"
+              disabled={takeoverSubmitting}
+              onClick={() => handleTakeoverAction(false)}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
 
       <footer className="agent-vm-footer">
         <button

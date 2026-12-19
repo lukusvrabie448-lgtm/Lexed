@@ -202,9 +202,9 @@ test("Voice catalog stays minimized (<= 6 options) with custom names while keepi
     GROQ_ORPHEUS_VOICES.map(v => ({ id: v.id, name: v.name })),
     [
       { id: "troy", name: "Atlas" },
-      { id: "diana", name: "Nova" },
-      { id: "autumn", name: "Lyra" },
-      { id: "daniel", name: "Orion" },
+      { id: "diana", name: "Clara" },
+      { id: "daniel", name: "Marcus" },
+      { id: "austin", name: "Leo" },
     ]
   );
 

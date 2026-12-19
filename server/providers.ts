@@ -1,5 +1,7 @@
 import { invokeLLM } from "./_core/llm";
-import { activeMcpPrompt, callMcpFunction, closeMcpConnections, connectEnabledMcpServers, geminiFunctionDeclarations, type ActiveMcpSet } from "./mcp";
+import { activeMcpPrompt, closeMcpConnections, connectEnabledMcpServers, geminiFunctionDeclarations, openAiMcpFunctionDeclarations, type ActiveMcpSet } from "./mcp";
+import { interceptToolCallForConfirmation } from "./action-confirmation";
+import type { PendingActionRecord } from "./db";
 import {
   fetchGoogleAIStudio,
   GoogleTransientError,
@@ -8,7 +10,8 @@ import {
   markGoogleModelCooldown,
   orderGoogleCandidateModels,
 } from "./google-resilience";
-import { getGeminiKeyPool, getGroqApiKey, getGroqKeyPool, getTavilyApiKey, getTavusApiKey } from "./runtime-keys";
+import { getGeminiKeyPool, getGroqApiKey, getGroqKeyPool, getTavilyApiKey, getTavusApiKey, markGeminiApiKeyInvalid } from "./runtime-keys";
+import { scalableKeyPool } from "./scalableKeyPool";
 import {
   formatAttachmentTextContext,
   hasBinaryMediaAttachments,
@@ -18,9 +21,23 @@ import {
 
 type ChatRole = "system" | "user" | "assistant";
 export type ChatMessage = { role: ChatRole; content: string; attachments?: LexedAttachmentPayload[] };
-type ProviderOptions = { ownerUserId: number; messages: ChatMessage[]; alias?: string; maxTokens?: number; thinking?: string; enableMcp?: boolean };
+type ProviderOptions = {
+  ownerUserId: number;
+  messages: ChatMessage[];
+  alias?: string;
+  maxTokens?: number;
+  thinking?: string;
+  enableMcp?: boolean;
+  onPluginThinking?: (info: { toolkit: string; label: string }) => void;
+  onConfirmAction?: (action: PendingActionRecord) => void;
+};
 type ExternalProvider = "google" | "groq";
-export type LexedStreamHandlers = { onText: (text: string) => void; onStatus?: (text: string) => void };
+export type LexedStreamHandlers = {
+  onText: (text: string) => void;
+  onStatus?: (text: string) => void;
+  onPluginThinking?: (info: { toolkit: string; label: string }) => void;
+  onConfirmAction?: (action: PendingActionRecord) => void;
+};
 export type LexedStreamResult = { text: string; finishReason: string; streamed: boolean };
 
 function injectMcpStatus(messages: ChatMessage[], set: ActiveMcpSet): ChatMessage[] {
@@ -142,23 +159,14 @@ function retryAfterSeconds(response: Response) {
 }
 
 const invalidGroqApiKeys = new Set<string>();
-let geminiPoolCursor = 0;
-let groqPoolCursor = 0;
 
 function orderedGeminiKeys(): string[] {
-  const pool = getGeminiKeyPool();
-  if (pool.length <= 1) return pool;
-  const start = geminiPoolCursor % pool.length;
-  geminiPoolCursor = (geminiPoolCursor + 1) % pool.length;
-  return [...pool.slice(start), ...pool.slice(0, start)];
+  return scalableKeyPool.orderKeys("gemini", getGeminiKeyPool());
 }
 
 function orderedGroqKeys(): string[] {
   const pool = getGroqKeyPool().filter(key => !invalidGroqApiKeys.has(key));
-  if (pool.length <= 1) return pool;
-  const start = groqPoolCursor % pool.length;
-  groqPoolCursor = (groqPoolCursor + 1) % pool.length;
-  return [...pool.slice(start), ...pool.slice(0, start)];
+  return scalableKeyPool.orderKeys("groq", pool);
 }
 
 function isGroqAuthFailure(status: number, detail = "") {
@@ -185,7 +193,8 @@ export function configuredProviders(env: NodeJS.ProcessEnv = process.env): Exter
   }
   const groqKey = env.GROQ_API_KEY?.trim();
   const groqUsable = Boolean(groqKey && !invalidGroqApiKeys.has(groqKey));
-  return [ ...(env.GEMINI_API_KEY?.trim() ? ["google" as const] : []), ...(groqUsable ? ["groq" as const] : []) ];
+  const hasGoogle = Boolean(env.GEMINI_API_KEY?.trim() || env.GOOGLE_API_KEY?.trim());
+  return [ ...(hasGoogle ? ["google" as const] : []), ...(groqUsable ? ["groq" as const] : []) ];
 }
 
 export function messagesHaveBinaryMedia(messages: ChatMessage[]): boolean {
@@ -256,6 +265,12 @@ function firstSystemMessage(messages: ChatMessage[]) {
   return messages.filter(message => message.role === "system").map(message => message.content).join("\n\n");
 }
 
+function isGoogleInvalidKeyError(status: number, detail = "") {
+  if (status === 401) return true;
+  if (status !== 400 && status !== 403) return false;
+  return /api[_ ]?key[_ ]?not[_ ]?valid|api_key_invalid|invalid.*api[_ ]?key|api[_ ]?key.*expired/i.test(detail);
+}
+
 async function requestGemini(messages: ChatMessage[], set: ActiveMcpSet, options: ProviderOptions) {
   const keys = orderedGeminiKeys();
   if (!keys.length) throw new Error("Google provider is not configured.");
@@ -269,59 +284,82 @@ async function requestGemini(messages: ChatMessage[], set: ActiveMcpSet, options
     model === DEFAULT_FAST_GEMINI_MODEL ? DEFAULT_GEMINI_MODEL : DEFAULT_FAST_GEMINI_MODEL,
     "gemini-3-flash-preview",
     "gemini-3.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
     "gemini-flash-lite-latest",
   ]);
   let activeModel = candidateModels[0] || model;
 
   for (let round = 0; round <= maxRounds; round += 1) {
-    const activeThinkingConfig = geminiThinkingConfig(activeModel, options.thinking);
-    const generationConfig: Record<string, unknown> = {
-      maxOutputTokens: 65536,
-      ...(activeThinkingConfig ? { thinkingConfig: activeThinkingConfig } : {}),
-    };
     const requestBody: Record<string, unknown> = {
       systemInstruction: { parts: [{ text: firstSystemMessage(messages) }] },
       contents,
-      generationConfig,
     };
     if (declarations.length) requestBody.tools = [{ functionDeclarations: declarations }];
     let response: Response | undefined;
     let payload: any = {};
+    let lastNonTransientStatus = 0;
+    let lastNonTransientDetail = "";
     const tryOrder = orderGoogleCandidateModels([activeModel, ...candidateModels]);
     outerLoop: for (const candidateModel of tryOrder) {
       activeModel = candidateModel;
-      const bodyWithModelConfig = {
-        ...requestBody,
-        generationConfig: {
-          maxOutputTokens: 65536,
-          ...(geminiThinkingConfig(candidateModel, options.thinking) ? { thinkingConfig: geminiThinkingConfig(candidateModel, options.thinking) } : {}),
-        },
-      };
-      for (const apiKey of keys) {
-        try {
-          response = await fetchGoogleAIStudio(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(candidateModel)}:generateContent`, {
-            method: "POST",
-            headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
-            body: JSON.stringify(bodyWithModelConfig),
-            signal: AbortSignal.timeout(candidateModel === DEFAULT_FAST_GEMINI_MODEL ? 18000 : 90000),
-          });
-        } catch (err) {
-          if (err instanceof Error && err.name === "TimeoutError") {
+      const baseThinking = geminiThinkingConfig(candidateModel, options.thinking);
+      const configsToTry = baseThinking
+        ? [
+            { maxOutputTokens: 65536, thinkingConfig: baseThinking },
+            { maxOutputTokens: 65536 },
+          ]
+        : [{ maxOutputTokens: 65536 }];
+
+      for (const generationConfig of configsToTry) {
+        const bodyWithModelConfig = { ...requestBody, generationConfig };
+        let sawModelError = false;
+        for (const apiKey of orderedGeminiKeys()) {
+          try {
+            response = await fetchGoogleAIStudio(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(candidateModel)}:generateContent`, {
+              method: "POST",
+              headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
+              body: JSON.stringify(bodyWithModelConfig),
+              signal: AbortSignal.timeout(candidateModel === DEFAULT_FAST_GEMINI_MODEL ? 18000 : 90000),
+            });
+          } catch (err) {
+            if (err instanceof Error && err.name === "TimeoutError") {
+              continue;
+            }
+            throw err;
+          }
+          payload = await response.json().catch(() => ({})) as any;
+          if (response.ok) break outerLoop;
+          const detail = typeof payload?.error?.message === "string" ? payload.error.message : "";
+          if (isGoogleInvalidKeyError(response.status, detail)) {
+            markGeminiApiKeyInvalid(apiKey);
+            lastNonTransientStatus = response.status;
+            lastNonTransientDetail = detail || "API key not valid";
             continue;
           }
-          throw err;
+          if (isGoogleTransientStatus(response.status)) {
+            continue;
+          }
+          lastNonTransientStatus = response.status;
+          lastNonTransientDetail = detail;
+          if (response.status === 400 || response.status === 404) {
+            sawModelError = true;
+            break;
+          }
+          throw new Error(`Google request failed (${response.status}).`);
         }
-        payload = await response.json().catch(() => ({})) as any;
-        if (response.ok) break outerLoop;
-        const detail = typeof payload?.error?.message === "string" ? payload.error.message : "";
-        if (isGoogleTransientStatus(response.status)) {
-          continue;
-        }
-        throw new Error(`Google request failed (${response.status}).`);
+        if (!sawModelError) break;
       }
       markGoogleModelCooldown(candidateModel, 90_000);
     }
     if (!response || !response.ok) {
+      if (lastNonTransientStatus && !isGoogleTransientStatus(lastNonTransientStatus)) {
+        throw new Error(
+          lastNonTransientDetail
+            ? `Google request failed (${lastNonTransientStatus}): ${lastNonTransientDetail}`
+            : `Google request failed (${lastNonTransientStatus}).`
+        );
+      }
       throw new GoogleTransientError((response?.status === 503 ? 503 : 429), "Google request");
     }
     const candidate = payload?.candidates?.[0];
@@ -340,7 +378,14 @@ async function requestGemini(messages: ChatMessage[], set: ActiveMcpSet, options
       const functionCall = part.functionCall;
       let result: unknown;
       try {
-        result = await callMcpFunction(set, String(functionCall.name), functionCall.args);
+        result = await interceptToolCallForConfirmation({
+          userId: options.ownerUserId,
+          functionName: String(functionCall.name),
+          args: functionCall.args,
+          set,
+          onPluginThinking: options.onPluginThinking,
+          onConfirmAction: options.onConfirmAction,
+        });
       } catch (error) {
         result = { error: error instanceof Error ? error.message : "MCP tool execution failed." };
       }
@@ -354,10 +399,7 @@ async function requestGemini(messages: ChatMessage[], set: ActiveMcpSet, options
 async function requestGroq(messages: ChatMessage[], set: ActiveMcpSet, options: ProviderOptions, modelOverride?: string) {
   const keys = orderedGroqKeys();
   if (!keys.length) throw new Error("Groq provider is not configured.");
-  const declarations = [...set.bindings.values()].map(({ functionName, server, tool }) => ({
-    type: "function",
-    function: { name: functionName, description: `${server.record.name} — ${tool.description || tool.name}`.slice(0, 1000), parameters: sanitizeOpenAIJsonSchema(tool.inputSchema) },
-  }));
+  const declarations = openAiMcpFunctionDeclarations(set);
   const chatMessages: any[] = messages.map(message => {
     const attachmentContext = formatAttachmentTextContext(message.attachments);
     const mergedContent = [message.content, attachmentContext].filter(Boolean).join("\n\n");
@@ -414,7 +456,14 @@ async function requestGroq(messages: ChatMessage[], set: ActiveMcpSet, options: 
       const functionName = String(call?.function?.name || "");
       let result: unknown;
       try {
-        result = await callMcpFunction(set, functionName, JSON.parse(call?.function?.arguments || "{}"));
+        result = await interceptToolCallForConfirmation({
+          userId: options.ownerUserId,
+          functionName,
+          args: JSON.parse(call?.function?.arguments || "{}"),
+          set,
+          onPluginThinking: options.onPluginThinking,
+          onConfirmAction: options.onConfirmAction,
+        });
       } catch (error) {
         result = { error: error instanceof Error ? error.message : "MCP tool execution failed." };
       }
@@ -546,18 +595,20 @@ async function generateByPasses(messages: ChatMessage[], set: ActiveMcpSet, opti
   const codeGeneration = isCodingIntent(prompt, options.alias);
   const singleHtmlArtifact = isSingleHtmlArtifactPrompt(prompt);
   const hasMedia = messagesHaveBinaryMedia(messages);
-  const googleOnly = (hasMedia || codeGeneration || (options.maxTokens ?? 0) > 4000) && getGeminiKeyPool().length > 0;
+  const hasPluginOrMcpTools = set.bindings.size > 0 || (set.connectorBindings?.size ?? 0) > 0;
+  const emptyToolSet: ActiveMcpSet = { servers: [], bindings: new Map(), failures: [] };
+  const googleOnly = (hasMedia || codeGeneration || hasPluginOrMcpTools || (options.maxTokens ?? 0) > 4000) && getGeminiKeyPool().length > 0;
   const plan = providerPassPlan(options.alias, options.thinking ?? "Low", process.env, hasMedia);
   if (!plan.length && !googleOnly) return requestManaged(messages, options);
-  const run = (index: number, passMessages: ChatMessage[]) => googleOnly
-    ? requestGoogleWithGroqFallback(passMessages, set, options, onStatus)
-    : requestWithFallback(plan[index] ?? plan[0], passMessages, set, options, onStatus);
-  if ((options.thinking ?? "Low") === "Low") return run(0, messages);
+  const run = (index: number, passMessages: ChatMessage[], passTools: ActiveMcpSet = emptyToolSet) => googleOnly
+    ? requestGoogleWithGroqFallback(passMessages, passTools, options, onStatus)
+    : requestWithFallback(plan[index] ?? plan[0], passMessages, passTools, options, onStatus);
+  if ((options.thinking ?? "Low") === "Low" || hasPluginOrMcpTools) return run(0, messages, set);
 
   const drafterMessages = addSystemInstruction(messages, "Drafter A: produce a complete, visually refined, context-accurate answer or interactive deliverable matching the user's exact request. Embed all provided visual asset URLs cleanly via <img> elements where applicable. Do not mention internal review steps.");
   let draft = "";
   try {
-    draft = await run(0, drafterMessages);
+    draft = await run(0, drafterMessages, set);
   } catch { /* A failed draft is retried directly on Google below. */ }
   if (!isNonEmptyResponse(draft)) {
     try {
@@ -575,14 +626,14 @@ async function generateByPasses(messages: ChatMessage[], set: ActiveMcpSet, opti
   if (options.thinking === "Medium") {
     const verifierMessages = anchorReviewPass(appendPass(messages, "assistant", draft), "Verifier B: independently verify visual craft, domain alignment (e.g. widescreen slide deck layouts and real <img> assets for presentations—never blocky canvas games), every edge case, import, null check, and interactive control against the user's request. Fix any defects or omissions and return the polished complete final answer only.", prompt);
     try {
-      const verified = await run(1, verifierMessages);
+      const verified = await run(1, verifierMessages, emptyToolSet);
       return isNonEmptyResponse(verified) ? verified : draft;
     } catch { return draft; }
   }
 
   const critiqueMessages = anchorReviewPass(appendDraftContext(appendPass(messages, "assistant", draft), draft), "Adversarial Critic: scrutinize the draft for domain mismatch (e.g., building a blocky canvas game when asked for a slideshow or report), missing embedded visual assets, weak typography/spacing, syntax bugs, missing imports/exports, incomplete stubs/placeholders, and omissions. Return concise actionable critique only; do not answer the user.", prompt);
   let critique = "";
-  try { critique = await run(1, critiqueMessages); }
+  try { critique = await run(1, critiqueMessages, emptyToolSet); }
   catch { return draft; }
   if (!isNonEmptyResponse(critique)) return draft;
 
@@ -593,7 +644,7 @@ async function generateByPasses(messages: ChatMessage[], set: ActiveMcpSet, opti
       : "Final Synthesizer: resolve the user's request using the draft and adversarial review. Correct errors, address important omissions, and return the final answer only.";
   const synthesisMessages = anchorReviewPass(appendDraftContext(appendPass(messages, "assistant", draft), draft, `Adversarial review notes:\n${critique}`), synthesisInstruction, prompt);
   try {
-    const synthesized = await run(2, synthesisMessages);
+    const synthesized = await run(2, synthesisMessages, emptyToolSet);
     return isNonEmptyResponse(synthesized) ? synthesized : draft;
   } catch { return draft; }
 }
@@ -612,6 +663,8 @@ async function requestGeminiStream(messages: ChatMessage[], set: ActiveMcpSet, o
     model === DEFAULT_FAST_GEMINI_MODEL ? DEFAULT_GEMINI_MODEL : DEFAULT_FAST_GEMINI_MODEL,
     "gemini-3-flash-preview",
     "gemini-3.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
     "gemini-flash-lite-latest",
   ]);
   let activeStreamModel = streamModels[0] || model;
@@ -620,44 +673,79 @@ async function requestGeminiStream(messages: ChatMessage[], set: ActiveMcpSet, o
     finishReason = "STOP";
     handlers.onStatus?.(round > 0 ? "Contemplating…" : "Thinking…");
     let response: Response | undefined;
+    let lastNonTransientStatus = 0;
+    let lastNonTransientDetail = "";
     const tryOrder = orderGoogleCandidateModels([activeStreamModel, ...streamModels]);
     outerStream: for (const candidateModel of tryOrder) {
       activeStreamModel = candidateModel;
       const activeThinking = geminiThinkingConfig(candidateModel, options.thinking);
-      const generationConfig: Record<string, unknown> = {
-        maxOutputTokens: 65536,
-        ...(activeThinking ? { thinkingConfig: activeThinking } : {}),
-      };
-      const requestBody: Record<string, unknown> = {
-        systemInstruction: { parts: [{ text: firstSystemMessage(messages) }] },
-        contents,
-        generationConfig,
-      };
-      if (declarations.length) requestBody.tools = [{ functionDeclarations: declarations }];
-      for (const apiKey of keys) {
-        try {
-          response = await fetchGoogleAIStudio(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(candidateModel)}:streamGenerateContent?alt=sse`, {
-            method: "POST",
-            headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
-            body: JSON.stringify(requestBody),
-            signal: AbortSignal.timeout(candidateModel === DEFAULT_FAST_GEMINI_MODEL ? 18000 : 90000),
-          });
-        } catch (err) {
-          if (err instanceof Error && err.name === "TimeoutError") {
+      const configsToTry = activeThinking
+        ? [
+            { maxOutputTokens: 65536, thinkingConfig: activeThinking },
+            { maxOutputTokens: 65536 },
+          ]
+        : [{ maxOutputTokens: 65536 }];
+
+      for (const generationConfig of configsToTry) {
+        const requestBody: Record<string, unknown> = {
+          systemInstruction: { parts: [{ text: firstSystemMessage(messages) }] },
+          contents,
+          generationConfig,
+        };
+        if (declarations.length) requestBody.tools = [{ functionDeclarations: declarations }];
+        let sawModelError = false;
+        for (const apiKey of orderedGeminiKeys()) {
+          try {
+            response = await fetchGoogleAIStudio(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(candidateModel)}:streamGenerateContent?alt=sse`, {
+              method: "POST",
+              headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
+              body: JSON.stringify(requestBody),
+              signal: AbortSignal.timeout(candidateModel === DEFAULT_FAST_GEMINI_MODEL ? 18000 : 90000),
+            });
+          } catch (err) {
+            if (err instanceof Error && err.name === "TimeoutError") {
+              continue;
+            }
+            throw err;
+          }
+          if (response.ok) break outerStream;
+          const errText = await response.text().catch(() => "");
+          let errDetail = "";
+          try {
+            const parsedErr = JSON.parse(errText) as any;
+            errDetail = typeof parsedErr?.error?.message === "string" ? parsedErr.error.message : "";
+          } catch {
+            errDetail = errText.slice(0, 200);
+          }
+          if (isGoogleInvalidKeyError(response.status, errDetail)) {
+            markGeminiApiKeyInvalid(apiKey);
+            lastNonTransientStatus = response.status;
+            lastNonTransientDetail = errDetail || "API key not valid";
             continue;
           }
-          throw err;
+          if (isGoogleTransientStatus(response.status)) {
+            continue;
+          }
+          lastNonTransientStatus = response.status;
+          lastNonTransientDetail = errDetail;
+          if (response.status === 400 || response.status === 404) {
+            sawModelError = true;
+            break;
+          }
+          throw new Error(`Google stream failed (${response.status}).`);
         }
-        if (response.ok) break outerStream;
-        const errText = await response.text().catch(() => "");
-        if (isGoogleTransientStatus(response.status)) {
-          continue;
-        }
-        throw new Error(`Google stream failed (${response.status}).`);
+        if (!sawModelError) break;
       }
       markGoogleModelCooldown(candidateModel, 90_000);
     }
     if (!response || !response.ok) {
+      if (lastNonTransientStatus && !isGoogleTransientStatus(lastNonTransientStatus)) {
+        throw new Error(
+          lastNonTransientDetail
+            ? `Google stream failed (${lastNonTransientStatus}): ${lastNonTransientDetail}`
+            : `Google stream failed (${lastNonTransientStatus}).`
+        );
+      }
       throw new GoogleTransientError((response?.status === 503 ? 503 : 429), "Google stream");
     }
     if (!response.body) throw new Error("Google returned no streaming response body.");
@@ -715,8 +803,18 @@ async function requestGeminiStream(messages: ChatMessage[], set: ActiveMcpSet, o
     contents.push(candidateContent ?? { role: "model", parts: [] });
     const functionResponses = [];
     for (const [functionName, args] of calls) {
+      handlers.onStatus?.(functionName.startsWith("lexed_conn_") ? "Using connected service…" : "Running plugin tool…");
       let result: unknown;
-      try { result = await callMcpFunction(set, functionName, args); }
+      try {
+        result = await interceptToolCallForConfirmation({
+          userId: options.ownerUserId,
+          functionName,
+          args,
+          set,
+          onPluginThinking: handlers.onPluginThinking ?? options.onPluginThinking,
+          onConfirmAction: handlers.onConfirmAction ?? options.onConfirmAction,
+        });
+      }
       catch (error) { result = { error: error instanceof Error ? error.message : "MCP tool execution failed." }; }
       functionResponses.push({ functionResponse: { name: functionName, response: { result } } });
     }
@@ -726,8 +824,9 @@ async function requestGeminiStream(messages: ChatMessage[], set: ActiveMcpSet, o
 }
 
 export async function generateLexedText(options: ProviderOptions) {
+  const prompt = originalUserPrompt(options.messages);
   const set: ActiveMcpSet = options.enableMcp
-    ? await connectEnabledMcpServers(options.ownerUserId)
+    ? await connectEnabledMcpServers(options.ownerUserId, prompt)
     : { servers: [], bindings: new Map(), failures: [] };
   const messages = options.enableMcp ? injectMcpStatus(options.messages, set) : options.messages;
   try {
@@ -738,22 +837,28 @@ export async function generateLexedText(options: ProviderOptions) {
 }
 
 export async function streamLexedText(options: ProviderOptions, handlers: LexedStreamHandlers): Promise<LexedStreamResult> {
+  const prompt = originalUserPrompt(options.messages);
   const set: ActiveMcpSet = options.enableMcp
-    ? await connectEnabledMcpServers(options.ownerUserId)
+    ? await connectEnabledMcpServers(options.ownerUserId, prompt)
     : { servers: [], bindings: new Map(), failures: [] };
   const messages = options.enableMcp ? injectMcpStatus(options.messages, set) : options.messages;
+  const effectiveOptions: ProviderOptions = {
+    ...options,
+    onPluginThinking: handlers.onPluginThinking ?? options.onPluginThinking,
+    onConfirmAction: handlers.onConfirmAction ?? options.onConfirmAction,
+  };
   try {
-    const prompt = originalUserPrompt(messages);
     const hasMedia = messagesHaveBinaryMedia(messages);
-    const googleOnly = (hasMedia || isCodingIntent(prompt, options.alias) || (options.maxTokens ?? 0) > 4000) && getGeminiKeyPool().length > 0;
+    const hasPluginOrMcpTools = set.bindings.size > 0 || (set.connectorBindings?.size ?? 0) > 0;
+    const googleOnly = (hasMedia || isCodingIntent(prompt, options.alias) || hasPluginOrMcpTools || (options.maxTokens ?? 0) > 4000) && getGeminiKeyPool().length > 0;
     const plan = providerPassPlan(options.alias, options.thinking ?? "Low", process.env, hasMedia);
-    if ((options.thinking ?? "Low") === "Low" && (googleOnly || (plan.length === 1 && plan[0] === "google"))) {
-      try { return await requestGeminiStream(messages, set, options, handlers); }
+    if (((options.thinking ?? "Low") === "Low" || hasPluginOrMcpTools) && (googleOnly || (plan.length === 1 && plan[0] === "google"))) {
+      try { return await requestGeminiStream(messages, set, effectiveOptions, handlers); }
       catch (error) {
         if (error instanceof GoogleTransientError && getGroqKeyPool().length > 0) {
           handlers.onStatus?.("Contemplating…");
           try {
-            const text = await requestGroq(messages, set, options, "openai/gpt-oss-120b");
+            const text = await requestGroq(messages, set, effectiveOptions, "openai/gpt-oss-120b");
             handlers.onText(text);
             return { text, finishReason: "STOP", streamed: false };
           } catch {
@@ -761,18 +866,18 @@ export async function streamLexedText(options: ProviderOptions, handlers: LexedS
           }
         }
         if (geminiModel(options.alias) !== DEFAULT_FAST_GEMINI_MODEL && getGeminiKeyPool().length > 0) {
-          const text = await requestGemini(messages, set, { ...options, alias: "Maer 3.6" });
+          const text = await requestGemini(messages, set, { ...effectiveOptions, alias: "Maer 3.6" });
           handlers.onText(text);
           return { text, finishReason: "STOP", streamed: false };
         }
         if (!configuredProviders().includes("groq")) throw error;
-        const text = await requestWithFallback("groq", messages, set, options, handlers.onStatus);
+        const text = await requestWithFallback("groq", messages, set, effectiveOptions, handlers.onStatus);
         handlers.onText(text);
         return { text, finishReason: "STOP", streamed: false };
       }
     }
     handlers.onStatus?.("Contemplating…");
-    const text = await generateByPasses(messages, set, options, handlers.onStatus);
+    const text = await generateByPasses(messages, set, effectiveOptions, handlers.onStatus);
     handlers.onText(text);
     return { text, finishReason: "STOP", streamed: false };
   } finally {
@@ -825,19 +930,36 @@ export async function testGroqChatCompletion() {
 }
 
 export async function testGoogleLiveCall() {
-  const apiKey = getGeminiKeyPool()[0];
-  if (!apiKey) throw new Error("Google API key is not configured.");
-  const model = geminiModel();
-  const response = await fetchGoogleAIStudio(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-    method: "POST",
-    headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
-    body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "Reply with exactly OK." }] }], generationConfig: { maxOutputTokens: 8 } }),
-    signal: AbortSignal.timeout(30000),
-  });
-  if (!response.ok) throw new Error(`Lexed core live-call test failed (${response.status}).`);
-  const payload = await response.json().catch(() => ({})) as any;
-  if (!Array.isArray(payload?.candidates?.[0]?.content?.parts)) throw new Error("Lexed core returned no live completion.");
-  return { ok: true as const, provider: "Lexed Core", model };
+  const keys = getGeminiKeyPool();
+  if (!keys.length) throw new Error("Google API key is not configured.");
+  const candidates = [geminiModel(), DEFAULT_FAST_GEMINI_MODEL, "gemini-2.5-flash", "gemini-flash-lite-latest"];
+  let lastStatus = 500;
+  let lastDetail = "";
+  for (const model of candidates) {
+    for (const apiKey of keys) {
+      const response = await fetchGoogleAIStudio(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
+        body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "Reply with exactly OK." }] }], generationConfig: { maxOutputTokens: 8 } }),
+        signal: AbortSignal.timeout(30000),
+      });
+      const payload = await response.json().catch(() => ({})) as any;
+      if (response.ok && Array.isArray(payload?.candidates?.[0]?.content?.parts)) {
+        return { ok: true as const, provider: "Lexed Core", model };
+      }
+      lastStatus = response.status;
+      lastDetail = typeof payload?.error?.message === "string" ? payload.error.message : "";
+      if (isGoogleInvalidKeyError(response.status, lastDetail)) {
+        markGeminiApiKeyInvalid(apiKey);
+        continue;
+      }
+    }
+  }
+  throw new Error(
+    lastDetail
+      ? `Lexed core live-call test failed (${lastStatus}): ${lastDetail}`
+      : `Lexed core live-call test failed (${lastStatus}).`
+  );
 }
 
 export async function providerStatus() {
@@ -846,7 +968,7 @@ export async function providerStatus() {
     { name: "Lexed Fast", category: "High-speed engine", status: getGroqKeyPool().length ? "active" : "not configured", aliases: "Jaer 4.5 · Jaer 4.8 · Lexed Voice" },
     { name: "Lexed Live Avatar", category: "Live Video & Voice Avatar", status: getTavusApiKey() ? "active" : "not configured", aliases: "Live Chat Avatar · Lexed Reel" },
     { name: "Lexed Search", category: "Search & Agent Mode", status: getTavilyApiKey() ? "active" : "not configured", aliases: "Deep Research · Agent Mode" },
-    { name: "Lexed Connections", category: "Plugins and connections", status: process.env.COMPOSIO_API_KEY?.trim() ? "active" : "not configured", aliases: "Toolkits · connected accounts" },
+    { name: "Lexed Connections", category: "User data & ToS sync", status: "active", aliases: "Docs · Email · Social" },
   ];
 }
 

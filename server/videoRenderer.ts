@@ -4,8 +4,30 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import type { MotionElement, MotionVideoPlan } from "../shared/motionVideo";
+import type { MediaAspectRatio } from "../shared/mediaStudio";
 
 type RGB = [number, number, number];
+
+function resolveRenderSize(aspectRatio: MediaAspectRatio = "16:9"): {
+  baseW: number;
+  baseH: number;
+  outW: number;
+  outH: number;
+  zoomW: number;
+  zoomH: number;
+} {
+  switch (aspectRatio) {
+    case "9:16":
+      return { baseW: 540, baseH: 960, outW: 720, outH: 1280, zoomW: 900, zoomH: 1600 };
+    case "1:1":
+      return { baseW: 640, baseH: 640, outW: 960, outH: 960, zoomW: 1200, zoomH: 1200 };
+    case "4:3":
+      return { baseW: 768, baseH: 576, outW: 1024, outH: 768, zoomW: 1280, zoomH: 960 };
+    case "16:9":
+    default:
+      return { baseW: 960, baseH: 540, outW: 1280, outH: 720, zoomW: 1600, zoomH: 900 };
+  }
+}
 
 function parseColor(color: string, fallback: RGB = [56, 189, 248]): RGB {
   const clean = color.trim();
@@ -383,10 +405,12 @@ function drawElementFrame(
 }
 
 export async function renderMotionPlanToMp4DataUrl(
-  plan: MotionVideoPlan
+  plan: MotionVideoPlan,
+  options?: { aspectRatio?: MediaAspectRatio }
 ): Promise<string | null> {
-  const width = 960;
-  const height = 540;
+  const size = resolveRenderSize(options?.aspectRatio);
+  const width = size.baseW;
+  const height = size.baseH;
   const fps = 30;
   const durationSec = Math.max(4, Math.min(6, Math.round(plan.durationSec || 5)));
   const totalFrames = durationSec * fps;
@@ -436,7 +460,7 @@ export async function renderMotionPlanToMp4DataUrl(
         "-i",
         "pipe:0",
         "-vf",
-        "scale=1280:720:flags=lanczos,vignette=PI/6,eq=contrast=1.05:saturation=1.1",
+        `scale=${size.outW}:${size.outH}:flags=lanczos,vignette=PI/6,eq=contrast=1.05:saturation=1.1`,
         "-c:v",
         "libx264",
         "-preset",
@@ -512,31 +536,39 @@ export type StoryboardShotInput = {
   cameraMove?: "dolly-in" | "dolly-out" | "pan-right" | "pan-left" | "crane-up";
 };
 
-function buildShotZoompanFilter(cameraMove: StoryboardShotInput["cameraMove"], frames: number): string {
-  const baseScale = "scale=1600:900:force_original_aspect_ratio=increase,crop=1600:900";
+function buildShotZoompanFilter(
+  cameraMove: StoryboardShotInput["cameraMove"],
+  frames: number,
+  aspectRatio: MediaAspectRatio = "16:9"
+): string {
+  const size = resolveRenderSize(aspectRatio);
+  const baseScale = `scale=${size.zoomW}:${size.zoomH}:force_original_aspect_ratio=increase,crop=${size.zoomW}:${size.zoomH}`;
+  const outRes = `${size.outW}x${size.outH}`;
   switch (cameraMove) {
     case "dolly-out":
-      return `${baseScale},zoompan=z='max(1.16-0.0016*on,1.0)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=1280x720:fps=30`;
+      return `${baseScale},zoompan=z='max(1.16-0.0016*on,1.0)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=${outRes}:fps=30`;
     case "pan-right":
-      return `${baseScale},zoompan=z='1.12':x='min((iw-iw/zoom)*on/${frames},iw-iw/zoom)':y='ih/2-(ih/zoom/2)':d=${frames}:s=1280x720:fps=30`;
+      return `${baseScale},zoompan=z='1.12':x='min((iw-iw/zoom)*on/${frames},iw-iw/zoom)':y='ih/2-(ih/zoom/2)':d=${frames}:s=${outRes}:fps=30`;
     case "pan-left":
-      return `${baseScale},zoompan=z='1.12':x='max((iw-iw/zoom)*(1-on/${frames}),0)':y='ih/2-(ih/zoom/2)':d=${frames}:s=1280x720:fps=30`;
+      return `${baseScale},zoompan=z='1.12':x='max((iw-iw/zoom)*(1-on/${frames}),0)':y='ih/2-(ih/zoom/2)':d=${frames}:s=${outRes}:fps=30`;
     case "crane-up":
-      return `${baseScale},zoompan=z='min(1.04+0.001*on,1.15)':x='iw/2-(iw/zoom/2)':y='max((ih-ih/zoom)*(1-on/${frames}),0)':d=${frames}:s=1280x720:fps=30`;
+      return `${baseScale},zoompan=z='min(1.04+0.001*on,1.15)':x='iw/2-(iw/zoom/2)':y='max((ih-ih/zoom)*(1-on/${frames}),0)':d=${frames}:s=${outRes}:fps=30`;
     case "dolly-in":
     default:
-      return `${baseScale},zoompan=z='min(zoom+0.0014,1.16)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=1280x720:fps=30`;
+      return `${baseScale},zoompan=z='min(zoom+0.0014,1.16)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=${outRes}:fps=30`;
   }
 }
 
 export async function renderStoryboardSlideshowMp4DataUrl(
-  shots: StoryboardShotInput[]
+  shots: StoryboardShotInput[],
+  options?: { aspectRatio?: MediaAspectRatio }
 ): Promise<string | null> {
   if (!shots.length) return null;
   if (shots.length === 1) {
-    return renderImageBufferToMp4DataUrl(shots[0].buffer, shots[0].mimeType);
+    return renderImageBufferToMp4DataUrl(shots[0].buffer, shots[0].mimeType, options);
   }
 
+  const aspectRatio = options?.aspectRatio ?? "16:9";
   const id = crypto.randomUUID();
   const tempFiles: string[] = [];
   const outPath = path.join(os.tmpdir(), `lexed-reel-${id}.mp4`);
@@ -555,7 +587,7 @@ export async function renderStoryboardSlideshowMp4DataUrl(
       tempFiles.push(filePath);
       await fs.writeFile(filePath, shot.buffer);
       inputs.push("-loop", "1", "-t", String(shotDurationSec), "-i", filePath);
-      const zp = buildShotZoompanFilter(shot.cameraMove, shotFrames);
+      const zp = buildShotZoompanFilter(shot.cameraMove, shotFrames, aspectRatio);
       filters.push(`[${i}:v]${zp},setsar=1[v${i}]`);
     }
 
@@ -617,8 +649,10 @@ export async function renderStoryboardSlideshowMp4DataUrl(
 
 export async function renderImageBufferToMp4DataUrl(
   imageBuffer: Buffer,
-  mimeType: string
+  mimeType: string,
+  options?: { aspectRatio?: MediaAspectRatio }
 ): Promise<string | null> {
+  const size = resolveRenderSize(options?.aspectRatio);
   const ext = mimeType.includes("png") ? "png" : mimeType.includes("webp") ? "webp" : "jpg";
   const id = crypto.randomUUID();
   const inPath = path.join(os.tmpdir(), `lexed-img-${id}.${ext}`);
@@ -637,7 +671,7 @@ export async function renderImageBufferToMp4DataUrl(
           "-i",
           inPath,
           "-vf",
-          "scale=1600:900:force_original_aspect_ratio=increase,crop=1600:900,zoompan=z='min(zoom+0.0011,1.15)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=150:s=1280x720:fps=30,vignette=PI/6,eq=contrast=1.05:saturation=1.1,format=yuv420p",
+          `scale=${size.zoomW}:${size.zoomH}:force_original_aspect_ratio=increase,crop=${size.zoomW}:${size.zoomH},zoompan=z='min(zoom+0.0011,1.15)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=150:s=${size.outW}x${size.outH}:fps=30,vignette=PI/6,eq=contrast=1.05:saturation=1.1,format=yuv420p`,
           "-t",
           "5",
           "-c:v",
@@ -674,11 +708,67 @@ export async function renderImageBufferToMp4DataUrl(
   }
 }
 
-export async function renderMotionPlanToPngDataUrl(
-  plan: MotionVideoPlan
+export async function renderMp4BufferToGifDataUrl(
+  mp4Buffer: Buffer,
+  options?: { aspectRatio?: MediaAspectRatio; fps?: number; maxDurationSec?: number }
 ): Promise<string | null> {
-  const width = 768;
-  const height = 512;
+  const aspectRatio = options?.aspectRatio ?? "16:9";
+  const fps = Math.max(8, Math.min(15, options?.fps ?? 12));
+  const maxDurationSec = Math.max(2, Math.min(6, options?.maxDurationSec ?? 5));
+  const targetWidth = aspectRatio === "9:16" ? 360 : aspectRatio === "1:1" ? 420 : 540;
+  const id = crypto.randomUUID();
+  const inPath = path.join(os.tmpdir(), `lexed-gif-in-${id}.mp4`);
+  const outPath = path.join(os.tmpdir(), `lexed-gif-out-${id}.gif`);
+
+  try {
+    await fs.writeFile(inPath, mp4Buffer);
+    const vf = `fps=${fps},scale=${targetWidth}:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3`;
+    const exitCode = await new Promise<number>((resolve, reject) => {
+      const ffmpeg = spawn(
+        "ffmpeg",
+        [
+          "-y",
+          "-t",
+          String(maxDurationSec),
+          "-i",
+          inPath,
+          "-vf",
+          vf,
+          "-loop",
+          "0",
+          "-f",
+          "gif",
+          outPath,
+        ],
+        { stdio: ["ignore", "ignore", "pipe"] }
+      );
+      ffmpeg.on("error", reject);
+      ffmpeg.on("close", code => resolve(code ?? 1));
+    });
+
+    if (exitCode !== 0) return null;
+    const gifBytes = await fs.readFile(outPath);
+    if (gifBytes.length < 256) return null;
+    return `data:image/gif;base64,${gifBytes.toString("base64")}`;
+  } catch (error) {
+    console.warn(
+      "[VideoRenderer] MP4-to-GIF conversion failed:",
+      error instanceof Error ? error.message : String(error)
+    );
+    return null;
+  } finally {
+    await fs.unlink(inPath).catch(() => undefined);
+    await fs.unlink(outPath).catch(() => undefined);
+  }
+}
+
+export async function renderMotionPlanToPngDataUrl(
+  plan: MotionVideoPlan,
+  options?: { aspectRatio?: MediaAspectRatio }
+): Promise<string | null> {
+  const size = resolveRenderSize(options?.aspectRatio ?? "4:3");
+  const width = size.baseW;
+  const height = size.baseH;
   const outPath = path.join(os.tmpdir(), `lexed-img-${crypto.randomUUID()}.png`);
 
   try {

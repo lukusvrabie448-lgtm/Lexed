@@ -8,6 +8,7 @@ import {
   attachmentInputSchema,
   type LexedAttachmentPayload,
 } from "../shared/attachments";
+import { LEXED_CREATOR_IDENTITY_PROMPT } from "../shared/creatorIdentity";
 
 type Thinking = "Low" | "Medium" | "High" | "Max" | "Extreme";
 type ResearchEvent =
@@ -128,7 +129,7 @@ async function makePlan(prompt: string, thinking: Thinking, ownerUserId: number,
 
 async function report(prompt: string, sources: Source[], verification: string, ownerUserId: number, alias?: string, attachments?: LexedAttachmentPayload[]) {
   const context = sources.map(source => `[${source.citation}] ${source.title}\nURL: ${source.url}\n${source.content?.slice(0, 7000)}`).join("\n\n");
-  const result = await generateLexedText({ ownerUserId, alias, maxTokens: 2200, messages: [{ role: "system", content: "You are Lexed Deep Research. Write a structured Markdown report. Every factual claim must use strict inline numbered citations like [1]. Use only citation numbers supplied in the source packet. Never invent URLs, citations, or facts not supported by the packet. If evidence conflicts, state the conflict and cite both sources. Do not add a References section because the client renders linked source cards." }, { role: "user", content: `Question: ${prompt}\nVerification notes: ${verification}\nSource packet:\n${context}`, ...(attachments?.length ? { attachments } : {}) }] });
+  const result = await generateLexedText({ ownerUserId, alias, maxTokens: 2200, messages: [{ role: "system", content: `You are Lexed Deep Research. Write a structured Markdown report. Every factual claim must use strict inline numbered citations like [1]. Use only citation numbers supplied in the source packet. Never invent URLs, citations, or facts not supported by the packet. If evidence conflicts, state the conflict and cite both sources. Do not add a References section because the client renders linked source cards.\n\n${LEXED_CREATOR_IDENTITY_PROMPT}` }, { role: "user", content: `Question: ${prompt}\nVerification notes: ${verification}\nSource packet:\n${context}`, ...(attachments?.length ? { attachments } : {}) }] });
   return result || "The research pass completed without a report.";
 }
 

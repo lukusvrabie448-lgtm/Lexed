@@ -1,7 +1,16 @@
-import { randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import firebaseConfig from "../../firebase-applet-config.json";
 
-const EPHEMERAL_SESSION_SECRET = randomBytes(32).toString("hex");
+const DETERMINISTIC_FALLBACK_SEED = [
+  firebaseConfig.projectId || "lexed-710ee",
+  firebaseConfig.appId || "lexed-app",
+  firebaseConfig.apiKey || "lexed-api",
+  firebaseConfig.firestoreDatabaseId || "default",
+].join(":");
+
+const DERIVED_FALLBACK_SECRET = createHash("sha256")
+  .update(`lexed-session:${DETERMINISTIC_FALLBACK_SEED}`)
+  .digest("hex");
 
 export const ENV = {
   get appId() {
@@ -22,7 +31,19 @@ export const ENV = {
     return (
       process.env.LEXED_SESSION_SECRET?.trim() ||
       process.env.SESSION_SECRET?.trim() ||
-      EPHEMERAL_SESSION_SECRET
+      DERIVED_FALLBACK_SECRET
+    );
+  },
+  get vaultKeySeed() {
+    return (
+      process.env.LEXED_VAULT_SECRET?.trim() ||
+      process.env.LEXED_SESSION_SECRET?.trim() ||
+      process.env.SESSION_SECRET?.trim() ||
+      createHash("sha256")
+        .update(
+          `vault:${DETERMINISTIC_FALLBACK_SEED}:${process.env.GOOGLE_CLIENT_SECRET ?? ""}`
+        )
+        .digest("hex")
     );
   },
   get databaseUrl() {

@@ -2,7 +2,7 @@ import { toast } from "sonner";
 import {
   describeFirebaseAuthError,
   signInWithFirebaseProvider,
-  signInWithGooglePopup,
+  startDirectGoogleOAuth,
   type OAuthProviderName,
 } from "@/lib/firebase";
 
@@ -16,11 +16,11 @@ export const startLogin = (provider?: OAuthProviderName) => {
     return;
   }
   if (provider === "google") {
-    void signInWithGooglePopup().catch(error => {
-      const code = String((error as { code?: string } | null)?.code || "");
-      if (code === "auth/popup-closed-by-user" || code === "auth/cancelled-popup-request") {
-        return;
+    void startDirectGoogleOAuth("/").then(outcome => {
+      if (!outcome.redirected && outcome.detail) {
+        toast.error(outcome.detail.message);
       }
+    }).catch(error => {
       const detail = describeFirebaseAuthError(error, "google");
       toast.error(detail.message);
     });

@@ -2315,18 +2315,36 @@ export async function consumePasswordResetToken(
     };
   }
 
-  const existing = await findActivePasswordResetToken(tokenHash);
-  if (!existing) return undefined;
-  await db
+  // Claim the token with a single conditional UPDATE. A read-then-update flow
+  // allows two concurrent reset requests to both observe the same live token.
+  const updateResult = await db
     .update(passwordResetTokens)
     .set({ usedAt: now })
     .where(
       and(
-        eq(passwordResetTokens.userId, existing.userId),
-        isNull(passwordResetTokens.usedAt)
+        eq(passwordResetTokens.tokenHash, tokenHash),
+        isNull(passwordResetTokens.usedAt),
+        gt(passwordResetTokens.expiresAt, now)
       )
     );
-  return { ...existing, usedAt: now };
+  const affectedRows = Number(
+    (updateResult as unknown as { affectedRows?: number }).affectedRows ?? 0
+  );
+  if (affectedRows !== 1) return undefined;
+
+  const rows = await db
+    .select()
+    .from(passwordResetTokens)
+    .where(eq(passwordResetTokens.tokenHash, tokenHash))
+    .limit(1);
+  if (!rows.length) return undefined;
+  return {
+    userId: rows[0]!.userId,
+    email: rows[0]!.email,
+    tokenHash: rows[0]!.tokenHash,
+    expiresAt: rows[0]!.expiresAt,
+    usedAt: now,
+  };
 }
 
 export async function bumpUserTokenVersion(userId: number): Promise<number> {
@@ -2617,14 +2635,24 @@ export async function claimDueEmailOutboxJobs(params: {
 
   const claimed: EmailOutboxRecord[] = [];
   for (const row of candidates) {
-    await db
+    const claimResult = await db
       .update(emailOutbox)
       .set({
         status: "sending",
         lockedAt: now,
         attempts: row.attempts + 1,
       })
-      .where(eq(emailOutbox.id, row.id));
+      .where(
+        and(
+          eq(emailOutbox.id, row.id),
+          or(eq(emailOutbox.status, "pending"), eq(emailOutbox.status, "failed")),
+          isNull(emailOutbox.lockedAt)
+        )
+      );
+    const affectedRows = Number(
+      (claimResult as unknown as { affectedRows?: number }).affectedRows ?? 0
+    );
+    if (affectedRows !== 1) continue;
     claimed.push({
       id: row.id,
       idempotencyKey: row.idempotencyKey,
@@ -3017,6 +3045,5 @@ export async function incrementProviderUsage(
   });
   return 1;
 }
-
 
 
